@@ -8,14 +8,28 @@ cost_rate.json
 layout_calib.json
 # 录像的客户区校准（按画面尺寸归档，同样是各人机器自己的）
 video_calib.json
-# 读窗口的校准（按「进程名 + 客户区尺寸」归档：播放器窗口里的画面缩放多少跟
-# 窗口大小、播放器设置都有关，同样不能提交）
+# 读窗口的校准（按「进程名 + 客户区尺寸」归档）
 window_calib.json
 
-# ---- Python ----
+# ---- Python / 测试 / IDE ----
 __pycache__/
 *.pyc
 *.pyo
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.vscode/
+.idea/
+
+# ---- 本地临时脚本、录像与日志 ----
+tmp_*.py
+tmp_*
+videos/
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.log
 
 # ---- 根目录下从视频里裁的临时分析截图（保留在本地，不进仓库）----
 /*.png

@@ -3844,7 +3844,8 @@ class MonitorApp:
             # （res.warn / 采样已停都只印 stderr），界面不再铺告警条。
             # 读数行 1：费用条 + 通道 + **本费**（照示意图把「本费」从展开区提到常驻区）
             counter = self.monitor.counter
-            per = float(counter.frames_per_cost) if counter is not None else LOGICAL_FPS
+            base_per = float(counter.frames_per_cost) if counter is not None else LOGICAL_FPS
+            per = base_per * 2.0 if getattr(res, 'negative', False) else base_per
             into = int(round(res.phase * per))
             self._set_text(
                 'bar', self.lb_bar,
@@ -3932,7 +3933,8 @@ class MonitorApp:
         """
         counter = self.monitor.counter
         per = float(counter.frames_per_cost) if counter is not None else LOGICAL_FPS
-        into = int(round(res.phase * per))
+        eff_per = per * 2.0 if getattr(res, 'negative', False) else per
+        into = int(round(res.phase * eff_per))
         parts = []
         # 局内负费（费用条上出现减号）：这一拍按速度减半在算（一费 60 逻辑帧）。
         if getattr(res, 'negative', False):
@@ -3963,7 +3965,7 @@ class MonitorApp:
             parts.append('共 %d 个' % n_cyc)
         else:
             parts.append('还没走完一个完整周期')
-        parts.append('本费 %d/%d 帧' % (into, int(round(per))))
+        parts.append('本费 %d/%d 帧' % (into, int(round(eff_per))))
         self._set_text('cycle', self.lb_cycle, '费用周期 ' + ' ｜ '.join(parts))
 
     def _render_previews(self, upd):

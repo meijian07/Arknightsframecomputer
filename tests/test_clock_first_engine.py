@@ -1,0 +1,1185 @@
+"""v2.0 挂钟主驱动 + 费用条观测校准引擎专项测试。
+
+重点验证用户重启项目时提出的三大核心痛点：
+1. 费用条头 1~4 帧死区（fill=0/1）立即平滑计数，不再发呆；
+2. 25% 减费（120 帧/费）与 25%+负费（240 帧/费）像素平段零漏帧；
+3. 鼠标光标遮挡费用条（OCCLUDED）全程平滑不丢帧、不乱跳；
+4. 1X/2X/子弹时间/暂停/满费长段混合切换与挂钟漂移闭环校偏。
+"""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / 'src') not in sys.path:
+    sys.path.insert(0, str(ROOT / 'src'))
+
+from akframe.cost_rate import RateEstimator  # noqa: E402
+from akframe.engine import ClockFirstCounter, ClockIntegrator  # noqa: E402
+from akframe.features import BarReading, PauseReading, SignReading, SpeedReading  # noqa: E402
+from akframe.fp24 import CostTiming, SPEED_NEGATIVE, SPEED_NORMAL, required_from_frames  # noqa: E402
+from akframe.synthesis import synthesized_width  # noqa: E402
+
+
+def _bar(fill: int, state: str = 'TRACK', *, occluded: bool = False,
+         confidence: float = 1.0, bar_w: int = 180) -> BarReading:
+    row = np.zeros(bar_w, dtype=np.int16)
+    return BarReading(
+        fill=fill, grey146=bar_w if state == 'MAX' else 0, grey88=0,
+        state=state, row=row, grey146_core=bar_w if state == 'MAX' else 0,
+        confidence=confidence, occluded=occluded,
+        occluded_cols=10 if occluded else 0,
+    )
+
+
+def _pause(running: bool = True, drawn: bool = True) -> PauseReading:
+    return PauseReading(ratio=0.35 if running else 0.06, running=running,
+                        drawn=drawn, solid=0.10 if drawn else 0.0)
+
+
+def _speed(m: float = 1.0, bullet: bool = False, has_digit: bool = True,
+           drawn: bool = True) -> SpeedReading:
+    return SpeedReading(
+        digit_ratio=0.30 if has_digit else 0.0,
+        corr_2x=1.0 if (has_digit and m > 1.5) else 0.2,
+        has_digit=has_digit and not bullet,
+        m=float('nan') if (bullet or not has_digit) else m,
+        bullet=bullet, conf='ok', drawn=drawn,
+    )
+
+
+class TestClockFirstEngine(unittest.TestCase):
+    def test_integrator_frac_never_negative(self):
+        ci = ClockIntegrator()
+        for _ in range(300):
+            ci.step(30.0, 1.0 / 60.0)
+            self.assertGreaterEqual(ci.frac, 0.0)
+        self.assertEqual(ci.total_int, 150)
+
+        # 负向修正不导致整数帧倒退
+        before = ci.total_int
+        ci.apply_correction(-2.3)
+        self.assertEqual(ci.total_int, before)
+        self.assertGreaterEqual(ci.frac, 0.0)
+
+    def test_head_deadzone_counts_immediately(self):
+        """周期头 4 帧费用条全为 0/1px 死区时，新引擎从第 1 帧就平滑出数。"""
+        c = ClockFirstCounter(bar_w=180, frames_per_cost=120.0)
+        # 60Hz 采样，1X 速度，前 8 拍 = 4 逻辑帧，费用条全程 fill=0/1
+        t = 0.0
+        dt = 1.0 / 60.0
+        for i in range(9):
+            fill = 0 if i < 6 else 1
+            res = c.step(i, t, _bar(fill, 'EMPTY' if fill == 0 else 'TRACK'),
+                         _pause(True), _speed(1.0))
+            t += dt
+        self.assertEqual(res.elapsed, 4)
+
+    def test_low_rate_25pct_and_negative_no_drop(self):
+        """25% 回费（120 帧/费）与叠加负费（240 帧/费）像素平段不漏帧。"""
+        for fpc, neg, total_logic in [(120.0, False, 240), (120.0, True, 240)]:
+            with self.subTest(fpc=fpc, neg=neg):
+                bar_w = 180
+                c = ClockFirstCounter(bar_w=bar_w, frames_per_cost=fpc)
+                if neg:
+                    c.set_negative_override(True)
+                timing = CostTiming(required=required_from_frames(fpc))
+                t = 0.0
+                dt = 1.0 / 30.0
+                # 第 0 拍进关起锚
+                c.step(0, t, _bar(0, 'EMPTY', bar_w=bar_w), _pause(True), _speed(1.0))
+                for k in range(1, total_logic + 1):
+                    t += dt
+                    timing.advance_one_frame(SPEED_NEGATIVE if neg else SPEED_NORMAL)
+                    w = synthesized_width(bar_w, float(bar_w), timing.phase())
+                    st = 'EMPTY' if w <= 1 else 'TRACK'
+                    c.step(k, t, _bar(w, st, bar_w=bar_w), _pause(True), _speed(1.0))
+                self.assertLessEqual(abs(c.elapsed - total_logic), 1,
+                                     f'实得 {c.elapsed} vs 真值 {total_logic}')
+
+    def test_cursor_occlusion_holds_smooth_without_drop_or_jump(self):
+        """运行中鼠标光标遮挡费用条 1.5 秒（45 帧），全程匀速不丢帧、移开后无跳变。"""
+        bar_w = 239
+        c = ClockFirstCounter(bar_w=bar_w, frames_per_cost=30.0)
+        timing = CostTiming(required=required_from_frames(30.0))
+        t = 0.0
+        dt = 1.0 / 30.0
+        c.step(0, t, _bar(0, 'EMPTY', bar_w=bar_w), _pause(True), _speed(1.0))
+        max_delta = 0
+        for k in range(1, 121):
+            t += dt
+            timing.advance_one_frame(SPEED_NORMAL)
+            w = synthesized_width(bar_w, float(bar_w), timing.phase())
+            if 30 <= k < 75:
+                # 模拟光标盖在前沿，读出荒谬错误宽度 15，标为 OCCLUDED
+                bar = _bar(15, 'OCCLUDED', occluded=True, confidence=0.1, bar_w=bar_w)
+            else:
+                bar = _bar(w, 'EMPTY' if w <= 1 else 'TRACK', bar_w=bar_w)
+            res = c.step(k, t, bar, _pause(True), _speed(1.0))
+            max_delta = max(max_delta, res.delta)
+        self.assertLessEqual(abs(c.elapsed - 120), 1)
+        self.assertLessEqual(max_delta, 2)
+
+    def test_mixed_speed_pause_bullet_and_long_max(self):
+        """1X -> 2X -> 暂停 -> 子弹时间 -> 满费 10 秒混合场景。"""
+        bar_w = 239
+        c = ClockFirstCounter(bar_w=bar_w, frames_per_cost=30.0)
+        t = 0.0
+        dt = 1.0 / 60.0
+        idx = 0
+        c.step(idx, t, _bar(20, 'TRACK', bar_w=bar_w), _pause(True), _speed(1.0))
+
+        # 1) 1X 跑 1 秒 = 30 帧（满费模拟纯挂钟）
+        for _ in range(60):
+            idx += 1
+            t += dt
+            c.step(idx, t, _bar(0, 'MAX', bar_w=bar_w), _pause(True), _speed(1.0))
+        self.assertEqual(c.elapsed, 30)
+
+        # 2) 2X 跑 1 秒 = 60 帧 -> 累计 90
+        for _ in range(60):
+            idx += 1
+            t += dt
+            c.step(idx, t, _bar(0, 'MAX', bar_w=bar_w), _pause(True), _speed(2.0))
+        self.assertEqual(c.elapsed, 90)
+
+        # 3) 暂停 2 秒 = 0 帧 -> 仍为 90
+        for _ in range(120):
+            idx += 1
+            t += dt
+            c.step(idx, t, _bar(0, 'MAX', bar_w=bar_w), _pause(False), _speed(2.0))
+        self.assertEqual(c.elapsed, 90)
+
+        # 4) 子弹时间 5 秒 = 30 帧 -> 累计 120
+        for _ in range(300):
+            idx += 1
+            t += dt
+            c.step(idx, t, _bar(0, 'MAX', bar_w=bar_w), _pause(True), _speed(2.0, bullet=True))
+        self.assertEqual(c.elapsed, 120)
+
+    def test_bar_calibrator_pulls_back_clock_drift(self):
+        """模拟系统挂钟偏慢 4%（每真帧仅给 0.96 帧 dt），费用条观测校准应把误差拉回 <=2 帧。"""
+        bar_w = 239
+        c = ClockFirstCounter(bar_w=bar_w, frames_per_cost=30.0)
+        timing = CostTiming(required=required_from_frames(30.0))
+        t = 0.0
+        # 故意注入 -4% 挂钟偏慢：120 真帧如果不校准会少 4.8 帧（只得 115）
+        dt_slow = (1.0 / 30.0) * 0.96
+        c.step(0, t, _bar(0, 'EMPTY', bar_w=bar_w), _pause(True), _speed(1.0))
+        for k in range(1, 121):
+            t += dt_slow
+            timing.advance_one_frame(SPEED_NORMAL)
+            w = synthesized_width(bar_w, float(bar_w), timing.phase())
+            st = 'EMPTY' if w <= 1 else 'TRACK'
+            c.step(k, t, _bar(w, st, bar_w=bar_w), _pause(True), _speed(1.0))
+        self.assertLessEqual(abs(c.elapsed - 120), 2,
+                             f'校准后应接近 120 帧，实得 {c.elapsed}')
+
+    def test_single_frame_step_after_long_pause_not_frozen(self):
+        """暂停超过 0.5s 后解暂停做单逻辑帧步进（含延迟 1 帧渲染与早 1 帧切回），精确计 +1 且不误冻结。"""
+        bar_w = 218
+        dt = 1.0 / 60.0
+        for case in ('jump_on_f2', 'delayed_after_pause', 'early_pause_1f'):
+            with self.subTest(case=case):
+                c = ClockFirstCounter(bar_w=bar_w, fps=60.0, frames_per_cost=30.0)
+                timing = CostTiming(required=required_from_frames(30.0))
+                for _ in range(14):
+                    timing.advance_one_frame(SPEED_NORMAL)
+                w0 = synthesized_width(bar_w, float(bar_w), timing.phase())
+                timing.advance_one_frame(SPEED_NORMAL)
+                w1 = synthesized_width(bar_w, float(bar_w), timing.phase())
+
+                t = 0.0
+                idx = 0
+                warns = []
+                # 1) 真正暂停 0.6s（36 拍 > 0.35s 门限）
+                for _ in range(36):
+                    res = c.step(idx, t, _bar(w0, 'TRACK', bar_w=bar_w),
+                                 _pause(False), _speed(1.0))
+                    if res.warn:
+                        warns.append(res.warn)
+                    idx += 1
+                    t += dt
+                self.assertEqual(c.elapsed, 0)
+
+                # 2) 单逻辑帧步进（33.3ms = 2 拍 60fps；或早 1 帧切回仅 1 拍 unpause）
+                if case == 'jump_on_f2':
+                    seq = [(True, w0), (True, w1), (False, w1), (False, w1)]
+                elif case == 'delayed_after_pause':
+                    seq = [(True, w0), (True, w0), (False, w1), (False, w1)]
+                else:
+                    seq = [(True, w0), (False, w1), (False, w1), (False, w1)]
+
+                for run_flag, fill in seq:
+                    res = c.step(idx, t, _bar(fill, 'TRACK', bar_w=bar_w),
+                                 _pause(run_flag), _speed(1.0))
+                    if res.warn:
+                        warns.append(res.warn)
+                    idx += 1
+                    t += dt
+
+                self.assertEqual(c.elapsed, 1, f'{case}: 期望 +1，实得 {c.elapsed} ({c.elapsed_f:.3f})')
+                self.assertNotIn('bar-still-freeze', warns)
+
+    def test_five_consecutive_single_frame_steps_after_long_pauses(self):
+        """连续 5 次「暂停 0.5s -> 单帧步进 33.3ms -> 暂停」，总增量必须精确为 +5 帧。"""
+        bar_w = 218
+        dt = 1.0 / 60.0
+        c = ClockFirstCounter(bar_w=bar_w, fps=60.0, frames_per_cost=30.0)
+        timing = CostTiming(required=required_from_frames(30.0))
+        for _ in range(10):
+            timing.advance_one_frame(SPEED_NORMAL)
+        cur_w = synthesized_width(bar_w, float(bar_w), timing.phase())
+
+        t = 0.0
+        idx = 0
+        warns = []
+
+        for step_no in range(5):
+            # 每次步进前先暂停 0.55s（33 拍）
+            for _ in range(33):
+                res = c.step(idx, t, _bar(cur_w, 'TRACK', bar_w=bar_w),
+                             _pause(False), _speed(1.0))
+                if res.warn:
+                    warns.append(res.warn)
+                idx += 1
+                t += dt
+
+            timing.advance_one_frame(SPEED_NORMAL)
+            next_w = synthesized_width(bar_w, float(bar_w), timing.phase())
+            before = c.elapsed
+            # 交替模拟：偶数次在第 2 拍跳变，奇数次在重回暂停后的第 1 拍延迟渲染跳变
+            if step_no % 2 == 0:
+                seq = [(True, cur_w), (True, next_w), (False, next_w), (False, next_w)]
+            else:
+                seq = [(True, cur_w), (True, cur_w), (False, next_w), (False, next_w)]
+
+            for run_flag, fill in seq:
+                res = c.step(idx, t, _bar(fill, 'TRACK', bar_w=bar_w),
+                             _pause(run_flag), _speed(1.0))
+                if res.warn:
+                    warns.append(res.warn)
+                idx += 1
+                t += dt
+
+            self.assertEqual(c.elapsed - before, 1,
+                             f'第 {step_no + 1} 次单帧步进增量应为 +1，实得 {c.elapsed - before}')
+            cur_w = next_w
+
+        self.assertEqual(c.elapsed, 5)
+        self.assertNotIn('bar-still-freeze', warns)
+
+    def test_bar_still_freeze_protects_occluded_pause_and_exposes_warn(self):
+        """鼠标遮挡暂停键导致费用条静止冻结时，保护持续生效且 FrameResult.warn 透出 bar-still-freeze。"""
+        bar_w = 218
+        dt = 1.0 / 60.0
+        c = ClockFirstCounter(bar_w=bar_w, fps=60.0, frames_per_cost=30.0)
+        t = 0.0
+        idx = 0
+        # 先正常运行几拍让门控进入 running 态
+        for fill in (40, 40, 48, 48, 56, 56):
+            c.step(idx, t, _bar(fill, 'TRACK', bar_w=bar_w), _pause(True), _speed(1.0))
+            idx += 1
+            t += dt
+
+        # 模拟鼠标挡住暂停键（drawn=False，滞回沿用 running=True）且游戏已暂停（fill=56 静止 0.8s）
+        freeze_warns = 0
+        frozen_elapsed = None
+        for _ in range(48):
+            res = c.step(idx, t, _bar(56, 'TRACK', bar_w=bar_w),
+                         _pause(running=False, drawn=False), _speed(1.0))
+            if res.warn == 'bar-still-freeze':
+                freeze_warns += 1
+                self.assertEqual(res.mode, 'pause')
+                self.assertEqual(res.delta, 0)
+                if frozen_elapsed is None:
+                    frozen_elapsed = res.elapsed
+                else:
+                    self.assertEqual(res.elapsed, frozen_elapsed)
+            idx += 1
+            t += dt
+
+        self.assertGreater(freeze_warns, 15, '冻结触发后应持续保持，不得被清零重来')
+
+        # 费用条恢复推进后立即解除冻结
+        res_resume = c.step(idx, t, _bar(64, 'TRACK', bar_w=bar_w),
+                            _pause(running=False, drawn=False), _speed(1.0))
+        self.assertEqual(res_resume.warn, '')
+        self.assertNotEqual(res_resume.mode, 'pause')
+
+    def test_negative_correction_rewinds_phase_no_deadlock_no_regression(self):
+        """参考相位超前触发负修正时，同步回拨参考相位，不死锁且显示帧数（整/浮）严格不倒退。"""
+        bar_w = 218
+        dt = 1.0 / 60.0
+        c = ClockFirstCounter(bar_w=bar_w, fps=60.0, frames_per_cost=30.0)
+        timing = CostTiming(required=required_from_frames(30.0))
+
+        # 进关起锚后，人为把 calibrator 内部参考相位超前推进 5 帧（复现 seg#17 开头场景）
+        timing.advance_one_frame(SPEED_NORMAL)
+        timing.advance_one_frame(SPEED_NORMAL)
+        w_init = synthesized_width(bar_w, float(bar_w), timing.phase())
+        c.step(0, 0.0, _bar(w_init, 'TRACK', bar_w=bar_w), _pause(True), _speed(1.0))
+        c.clock.adopt(275, 275.50)
+        for _ in range(5):
+            c.calibrator.timing.advance_one_frame(SPEED_NORMAL)
+
+        prev_int = c.elapsed
+        prev_f = c.elapsed_f
+        max_brake = 0.0
+        t = 0.0
+        idx = 1
+        # 连续运行 25 逻辑帧（50 拍 60fps）
+        for k in range(25):
+            timing.advance_one_frame(SPEED_NORMAL)
+            w = synthesized_width(bar_w, float(bar_w), timing.phase())
+            st = 'EMPTY' if w < 2 else 'TRACK'
+            for _ in range(2):
+                t += dt
+                res = c.step(idx, t, _bar(w, st, bar_w=bar_w), _pause(True), _speed(1.0))
+                self.assertGreaterEqual(res.elapsed, prev_int, '整数帧不得倒退')
+                self.assertGreaterEqual(res.elapsed_f + 1e-9, prev_f, '浮点显示帧不得倒退')
+                prev_int = res.elapsed
+                prev_f = res.elapsed_f
+                max_brake = max(max_brake, c.clock._brake_f)
+                idx += 1
+
+        # 刹车已平滑消化完毕且无失控累积
+        self.assertLessEqual(max_brake, 5.0, f'刹车峰值过大: {max_brake}')
+        self.assertAlmostEqual(c.clock._brake_f, 0.0, places=3, msg='刹车未在连续运行中平滑消化')
+        # 25 真帧扣除最初 5 帧超前纠偏，总计推进应在 19..22 帧之间（绝无死锁）
+        gained = c.elapsed - 275
+        self.assertTrue(19 <= gained <= 23, f'纠偏后应平稳推进约 20 帧，实得 +{gained}')
+
+    def test_rate_estimator_negative_cycles_and_pollution_filtering(self):
+        """RateEstimator 应正确识别纯负费周期（60/120/240）并过滤遮挡与正负混合污染周期。"""
+        bar_w = 218
+        bar_wf = 218.19
+
+        def feed_cycle(est: RateEstimator, fpc: float, *, neg: bool = False,
+                       occ_at: int | None = None, mix_neg_at: int | None = None):
+            timing = CostTiming(required=required_from_frames(fpc))
+            n = int(round(fpc * (2 if neg else 1)))
+            for k in range(1, n + 1):
+                cur_neg = (not neg) if (mix_neg_at is not None and k >= mix_neg_at) else neg
+                timing.advance_one_frame(SPEED_NEGATIVE if cur_neg else SPEED_NORMAL)
+                w = min(synthesized_width(bar_w, bar_wf, timing.phase()), bar_w)
+                if occ_at is not None and k == occ_at:
+                    est.feed(w, 'OCCLUDED', neg=cur_neg, occluded=True)
+                elif w > 0:
+                    est.feed(w, 'TRACK', neg=cur_neg, occluded=False)
+                else:
+                    est.feed(0, 'EMPTY', neg=cur_neg, occluded=False)
+            # 周期回卷收尾
+            return est.feed(0, 'EMPTY', neg=neg, occluded=False)
+
+        # 1) 纯负费周期 30x2=60, 60x2=120, 120x2=240 均精确锁定基础速率
+        for base_fpc in (30.0, 60.0, 120.0):
+            with self.subTest(base_fpc=base_fpc):
+                est = RateEstimator(bar_w, bar_wf, bar_w)
+                res = feed_cycle(est, base_fpc, neg=True)
+                self.assertEqual(res.conf, 'high', f'base_fpc={base_fpc} 纯负费未高置信锁档: {res}')
+                self.assertAlmostEqual(res.frames_per_cost, base_fpc, places=3)
+
+        # 2) 遮挡周期与正负混合周期必须被丢弃，不得写入 _cycles 污染后续锁档
+        est = RateEstimator(bar_w, bar_wf, bar_w)
+        res_occ = feed_cycle(est, 60.0, neg=False, occ_at=25)
+        self.assertEqual(res_occ.conf, 'unknown')
+        self.assertIsNone(res_occ.frames_per_cost)
+        self.assertEqual(len(est._cycles), 0)
+
+        res_mix = feed_cycle(est, 60.0, neg=False, mix_neg_at=30)
+        self.assertEqual(res_mix.conf, 'unknown')
+        self.assertIsNone(res_mix.frames_per_cost)
+        self.assertEqual(len(est._cycles), 0)
+
+        # 污染被过滤后，喂入一个干净的 60fpc 纯负费周期（120 帧）应精确锁定 60.0
+        res_clean = feed_cycle(est, 60.0, neg=True)
+        self.assertEqual(res_clean.conf, 'high')
+        self.assertAlmostEqual(res_clean.frames_per_cost, 60.0, places=3)
+
+    def test_counter_required_adopt_and_calibration_toggle(self):
+        """验证 ClockFirstCounter(required=...)、adopt() 状态迁移与 set_calibration_enabled(False->True)。"""
+        # 1) required 参数自动推导 frames_per_cost
+        c60 = ClockFirstCounter(bar_w=218, required=required_from_frames(60.0))
+        c120 = ClockFirstCounter(bar_w=218, required=required_from_frames(120.0))
+        self.assertAlmostEqual(c60.frames_per_cost, 60.0, places=2)
+        self.assertAlmostEqual(c120.frames_per_cost, 120.0, places=2)
+
+        # 2) adopt() 完整迁移计数、周期统计、倍速记忆、负费与校准开关状态
+        src = ClockFirstCounter(bar_w=218, frames_per_cost=30.0, calibration_enabled=False)
+        src.clock.adopt(123, 123.75)
+        src.bar_fill_count = 4
+        src.bar_fill_frames = 120
+        src.cycle_lengths = [30, 30, 30, 30]
+        src._last_wrap_elapsed = 120
+        src.gate.last_m = 2.0
+        src.gate._digit_seen = True
+        src._neg = True
+
+        dst = ClockFirstCounter(bar_w=218, frames_per_cost=60.0, calibration_enabled=True)
+        dst.adopt(src)
+        self.assertEqual(dst.elapsed, 123)
+        self.assertAlmostEqual(dst.elapsed_f, 123.75, places=6)
+        self.assertEqual(dst.bar_fill_count, 4)
+        self.assertEqual(dst.bar_fill_frames, 120)
+        self.assertEqual(dst.cycle_lengths, [30, 30, 30, 30])
+        self.assertEqual(dst._last_wrap_elapsed, 120)
+        self.assertEqual(dst.last_m, 2.0)
+        self.assertTrue(dst.gate._digit_seen)
+        self.assertTrue(dst._neg)
+        self.assertFalse(dst.calibration_enabled)
+        # 深拷贝校验：修改原对象 cycle_lengths 不影响 dst
+        src.cycle_lengths.append(99)
+        self.assertEqual(len(dst.cycle_lengths), 4)
+
+        # 3) set_calibration_enabled(False -> True)：禁用期间纯挂钟，开启后恢复费用条闭环拉偏
+        bar_w = 239
+        c = ClockFirstCounter(bar_w=bar_w, frames_per_cost=30.0, calibration_enabled=False)
+        self.assertFalse(c.calibration_enabled)
+        timing = CostTiming(required=required_from_frames(30.0))
+        t = 0.0
+        dt_slow = (1.0 / 30.0) * 0.90  # 故意慢 10%
+        c.step(0, t, _bar(0, 'EMPTY', bar_w=bar_w), _pause(True), _speed(1.0))
+        modes_off = set()
+        for k in range(1, 31):
+            t += dt_slow
+            timing.advance_one_frame(SPEED_NORMAL)
+            w = synthesized_width(bar_w, float(bar_w), timing.phase())
+            res = c.step(k, t, _bar(w, 'EMPTY' if w <= 1 else 'TRACK', bar_w=bar_w),
+                         _pause(True), _speed(1.0))
+            modes_off.add(res.mode)
+        # 禁用校准时严格按慢 10% 挂钟计 27 帧，不进入 clock-calib
+        self.assertNotIn('clock-calib', modes_off)
+        self.assertEqual(c.elapsed, 27)
+
+        # 切换启用校准（False -> True）：重新同步并后续把新产生的挂钟漂移拉齐
+        c.set_calibration_enabled(True)
+        self.assertTrue(c.calibration_enabled)
+        before_on = c.elapsed
+        modes_on = set()
+        for k in range(31, 121):
+            t += dt_slow
+            timing.advance_one_frame(SPEED_NORMAL)
+            w = synthesized_width(bar_w, float(bar_w), timing.phase())
+            res = c.step(k, t, _bar(w, 'EMPTY' if w <= 1 else 'TRACK', bar_w=bar_w),
+                         _pause(True), _speed(1.0))
+            modes_on.add(res.mode)
+        gained_on = c.elapsed - before_on
+        # 90 真帧若不校准仅得 81 帧；开启校准后应被拉回接近 90 帧（误差 <= 2）
+        self.assertIn('clock-calib', modes_on)
+        self.assertLessEqual(abs(gained_on - 90), 2, f'开启校准后期望接近 90 帧，实得 {gained_on}')
+
+    def test_resume_edge_80ms_jitter_clamped_no_surge_no_brake_avalanche(self):
+        """pause -> run 上升沿出现 80ms 抓屏抖动时，首拍限幅不暴冲 +2.4 帧且不灌爆 _brake_f。"""
+        bar_w = 218
+        bar_wf = 218.1905
+        c = ClockFirstCounter(bar_w=bar_w, fps=60.0, bar_width_frac=bar_wf,
+                              visible_w=bar_w, frames_per_cost=30.0)
+        timing = CostTiming(required=required_from_frames(30.0))
+        for _ in range(5):
+            timing.advance_one_frame(SPEED_NORMAL)
+        w0 = synthesized_width(bar_w, bar_wf, timing.phase())
+        timing.advance_one_frame(SPEED_NORMAL)
+        w1 = synthesized_width(bar_w, bar_wf, timing.phase())
+
+        t = 0.0
+        idx = 0
+        # 暂停 10 拍静默起锚
+        for _ in range(10):
+            c.step(idx, t, _bar(w0, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+            idx += 1
+            t += 1.0 / 60.0
+        self.assertEqual(c.elapsed, 0)
+
+        # 上升沿出现 80ms 严重抓屏抖动（若不限幅 30*0.08=2.4 帧直接暴冲 +2）
+        t += 0.080
+        res_rise = c.step(idx, t, _bar(w1, 'TRACK', bar_w=bar_w), _pause(True), _speed(1.0))
+        idx += 1
+        self.assertLessEqual(res_rise.elapsed, 1, f'上升沿 80ms 抖动不应暴冲: {res_rise.elapsed} ({res_rise.elapsed_f:.2f})')
+        self.assertLessEqual(c.clock._brake_f, 0.01, f'不应灌入过量刹车: {c.clock._brake_f}')
+
+        # 切回暂停后精准落定在 +1 帧，且刹车归零不影响后续步进
+        for _ in range(3):
+            t += 1.0 / 60.0
+            c.step(idx, t, _bar(w1, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+            idx += 1
+        self.assertEqual(c.elapsed, 1, f'单步应精准为 +1，实得 {c.elapsed} ({c.elapsed_f:.3f})')
+        self.assertAlmostEqual(c.clock._brake_f, 0.0, places=6)
+
+    def test_short_16ms_step_with_fill_jump_inside_run1_carries_cleanly(self):
+        """16.7ms 极短单帧步进（fill 已在 run=1 内跳变）切回暂停后立刻精准进位 +1，不卡 .50/.72/.95。"""
+        bar_w = 218
+        bar_wf = 218.1905
+        dt = 1.0 / 60.0
+        for init_frac in (0.0, 0.25, 0.45):
+            with self.subTest(init_frac=init_frac):
+                c = ClockFirstCounter(bar_w=bar_w, fps=60.0, bar_width_frac=bar_wf,
+                                      visible_w=bar_w, frames_per_cost=30.0)
+                t = 0.0
+                idx = 0
+                # 暂停起锚于 fill=14（第 3 帧），下帧 fill=22（第 4 帧）
+                for _ in range(5):
+                    c.step(idx, t, _bar(14, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+                    idx += 1
+                    t += dt
+                if init_frac > 0.0:
+                    c.clock.adopt(0, init_frac)
+                    c.calibrator._frac_phase_f = init_frac
+
+                # 仅 1 拍 16.7ms running 且 fill 已在 run=1 内跳到 22
+                c.step(idx, t, _bar(22, 'TRACK', bar_w=bar_w), _pause(True), _speed(1.0))
+                idx += 1
+                t += dt
+                # 切回暂停，post_pause 不因 prev_fill == 22 早退，立刻补齐到整数 +1
+                for _ in range(3):
+                    c.step(idx, t, _bar(22, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+                    idx += 1
+                    t += dt
+                self.assertEqual(c.elapsed, 1,
+                                 f'init_frac={init_frac}: 期望精准 +1，实得 {c.elapsed} ({c.elapsed_f:.3f})')
+
+    def test_pause_jitter_skipped_step_recovered_while_cursor_flash_ignored(self):
+        """采样抖动整段跨过单帧步进（两拍皆暂停、14->22 稳定 >=2 拍）补齐 +1；暂停态光标闪过 0 误触发。"""
+        bar_w = 218
+        bar_wf = 218.1905
+        dt = 1.0 / 60.0
+        c = ClockFirstCounter(bar_w=bar_w, fps=60.0, bar_width_frac=bar_wf,
+                              visible_w=bar_w, frames_per_cost=30.0)
+        t = 0.0
+        idx = 0
+        # 1) 暂停稳定于 fill=14
+        for _ in range(6):
+            c.step(idx, t, _bar(14, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+            idx += 1
+            t += dt
+        self.assertEqual(c.elapsed, 0)
+
+        # 2) 暂停态单帧白色光标闪过（14 -> 22 仅 1 拍后立即回 14，或 14 -> 75 跳变过大）：必须 0 误加
+        c.step(idx, t, _bar(22, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+        idx += 1
+        t += dt
+        c.step(idx, t, _bar(14, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+        idx += 1
+        t += dt
+        self.assertEqual(c.elapsed, 0, '单帧光标闪过不应误加帧')
+
+        # 2b) 光标大跳变（14 -> 75 即使停留 3 拍）超出单步残差也必须拒收
+        for _ in range(3):
+            c.step(idx, t, _bar(75, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+            idx += 1
+            t += dt
+        c.step(idx, t, _bar(14, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+        idx += 1
+        t += dt
+        self.assertEqual(c.elapsed, 0, '光标大幅跳变即使稳定数拍也不应误加帧')
+
+        # 3) 真实抖动跨过整次单帧步进（模拟 65ms dt 间隔，两拍皆暂停、14 -> 22 稳定保持 2 拍）
+        t += 0.065
+        c.step(idx, t, _bar(22, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+        idx += 1
+        self.assertEqual(c.elapsed, 0, '第 1 拍候选尚未稳定满 2 拍，不应提前进位')
+        t += dt
+        c.step(idx, t, _bar(22, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+        idx += 1
+        self.assertEqual(c.elapsed, 1, f'稳定第 2 拍应精准补齐 +1，实得 {c.elapsed} ({c.elapsed_f:.3f})')
+
+        # 后续继续停留在 fill=22 不得重复加帧
+        for _ in range(5):
+            t += dt
+            c.step(idx, t, _bar(22, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+            idx += 1
+        self.assertEqual(c.elapsed, 1)
+
+    def test_full_bar_218_and_wrap_to_empty_single_frame_steps(self):
+        """2560x1483 后期周期（第 12+ 费）210 -> 218 -> EMPTY(0) 单帧步进不拒收、不漏帧。"""
+        bar_w = 218
+        bar_wf = 218.1905
+        dt = 1.0 / 60.0
+        for wrap_in_run1 in (False, True):
+            with self.subTest(wrap_in_run1=wrap_in_run1):
+                c = ClockFirstCounter(bar_w=bar_w, fps=60.0, bar_width_frac=bar_wf,
+                                      visible_w=bar_w, frames_per_cost=30.0)
+                t = 0.0
+                idx = 0
+                # 起锚于 210（首周期末帧，尚不知处于第 12+ 费）
+                for _ in range(6):
+                    c.step(idx, t, _bar(210, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+                    idx += 1
+                    t += dt
+                self.assertEqual(c.elapsed, 0)
+
+                # B30: 210 -> 218（run=1 16.7ms + 暂停后延迟渲染）
+                c.step(idx, t, _bar(210, 'TRACK', bar_w=bar_w), _pause(True), _speed(1.0))
+                idx += 1
+                t += dt
+                for _ in range(10):
+                    c.step(idx, t, _bar(218, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+                    idx += 1
+                    t += dt
+                self.assertEqual(c.elapsed, 1,
+                                 f'B30 (210->218) 期望 +1，实得 {c.elapsed} ({c.elapsed_f:.3f})')
+
+                # B31: 218 -> EMPTY(0)（run=1 仅 16.7ms；测 EMPTY 在 run=1 内或暂停后才渲染两种情形）
+                if wrap_in_run1:
+                    c.step(idx, t, _bar(0, 'EMPTY', bar_w=bar_w), _pause(True), _speed(1.0))
+                else:
+                    c.step(idx, t, _bar(218, 'TRACK', bar_w=bar_w), _pause(True), _speed(1.0))
+                idx += 1
+                t += dt
+                for _ in range(6):
+                    c.step(idx, t, _bar(0, 'EMPTY', bar_w=bar_w), _pause(False), _speed(1.0))
+                    idx += 1
+                    t += dt
+                self.assertEqual(c.elapsed, 2,
+                                 f'B31 (218->EMPTY, in_run1={wrap_in_run1}) 期望累计 2，实得 {c.elapsed} ({c.elapsed_f:.3f})')
+
+    def test_first_cost_deadzone_single_step_credits_two_frames_on_anchor(self):
+        """模拟开局实机短窗 #1 EMPTY (0.3f) + #2 TRACK(7) (0.3f) 首次起锚精确补齐到 2，走完 30 帧精确得 30；
+        同时验证中盘直接单步 EMPTY -> TRACK(7)（无先导 EMPTY 突发段）只计 1 帧、绝不误加到 2。
+        """
+        bar_w = 218
+        bar_wf = 218.1905
+        dt_pause = 1.0 / 60.0
+        dt_short = 0.010  # 10ms = 0.30 逻辑帧（复现实机短窗）
+
+        # 1) 开局 30 帧完整单步周期（#1 EMPTY, #2 TRACK(7), #3..#29 TRACK(14..210), #30 EMPTY）
+        c = ClockFirstCounter(bar_w=bar_w, fps=60.0, bar_width_frac=bar_wf,
+                              visible_w=bar_w, frames_per_cost=30.0)
+        c.mark_zero_start(0)
+        timing = CostTiming(required=required_from_frames(30.0))
+        t = 0.0
+        idx = 0
+
+        # 开局暂停停在 EMPTY(0)
+        for _ in range(10):
+            c.step(idx, t, _bar(0, 'EMPTY', bar_w=bar_w), _pause(False), _speed(1.0))
+            idx += 1
+            t += dt_pause
+        self.assertEqual(c.elapsed, 0)
+
+        cur_state, cur_fill = 'EMPTY', 0
+        for step_no in range(1, 31):
+            timing.advance_one_frame(SPEED_NORMAL)
+            next_w = min(synthesized_width(bar_w, bar_wf, timing.phase()), bar_w)
+            next_state = 'EMPTY' if next_w < 2 else 'TRACK'
+            # 10ms 短窗运行 1 拍（渲染延迟到暂停后第 1 拍才出新宽度）
+            c.step(idx, t, _bar(cur_fill, cur_state, bar_w=bar_w), _pause(True), _speed(1.0))
+            idx += 1
+            t += dt_short
+            # 暂停 10 拍（约 0.167s > POST_PAUSE_OBSERVE_S）
+            for _ in range(10):
+                c.step(idx, t, _bar(next_w, next_state, bar_w=bar_w), _pause(False), _speed(1.0))
+                idx += 1
+                t += dt_pause
+            cur_state, cur_fill = next_state, next_w
+            if step_no == 2:
+                self.assertEqual(c.elapsed, 2,
+                                 f'开局 #2 首锚应立刻补齐至 2，实得 {c.elapsed} ({c.elapsed_f:.3f})')
+
+        self.assertEqual(c.elapsed, 30,
+                         f'开局完整 30 帧短窗单步应精确得 30，实得 {c.elapsed} ({c.elapsed_f:.3f})')
+
+        # 2) 对照组：中盘第 12+ 费（仅有 1 帧 EMPTY），首次单步直接 EMPTY -> TRACK(7) 只能计 +1
+        c_mid = ClockFirstCounter(bar_w=bar_w, fps=60.0, bar_width_frac=bar_wf,
+                                  visible_w=bar_w, frames_per_cost=30.0)
+        c_mid.mark_zero_start(0)
+        t = 0.0
+        idx = 0
+        for _ in range(10):
+            c_mid.step(idx, t, _bar(0, 'EMPTY', bar_w=bar_w), _pause(False), _speed(1.0))
+            idx += 1
+            t += dt_pause
+        c_mid.step(idx, t, _bar(0, 'EMPTY', bar_w=bar_w), _pause(True), _speed(1.0))
+        idx += 1
+        t += dt_pause
+        c_mid.step(idx, t, _bar(7, 'TRACK', bar_w=bar_w), _pause(True), _speed(1.0))
+        idx += 1
+        t += dt_pause
+        for _ in range(6):
+            c_mid.step(idx, t, _bar(7, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+            idx += 1
+            t += dt_pause
+        self.assertEqual(c_mid.elapsed, 1,
+                         f'中盘单步 EMPTY->7 应仅计 1 帧，实得 {c_mid.elapsed} ({c_mid.elapsed_f:.3f})')
+
+    def test_first_cost_deadzone_paused_jitter_anchor_credits_two_frames(self):
+        """开局 #1 EMPTY 单步结束后，#2 被抓屏抖动整段跨过、在持续暂停态首次见到 TRACK(7) 时仍精确补齐至 2。"""
+        bar_w = 218
+        bar_wf = 218.1905
+        dt = 1.0 / 60.0
+        c = ClockFirstCounter(bar_w=bar_w, fps=60.0, bar_width_frac=bar_wf,
+                              visible_w=bar_w, frames_per_cost=30.0)
+        c.mark_zero_start(0)
+
+        t = 0.0
+        idx = 0
+        # 开局暂停 EMPTY
+        for _ in range(10):
+            c.step(idx, t, _bar(0, 'EMPTY', bar_w=bar_w), _pause(False), _speed(1.0))
+            idx += 1
+            t += dt
+        # #1 短窗单步仍停在 EMPTY（经过 > 0.12s 暂停窗）
+        c.step(idx, t, _bar(0, 'EMPTY', bar_w=bar_w), _pause(True), _speed(1.0))
+        idx += 1
+        t += 0.011
+        for _ in range(12):
+            c.step(idx, t, _bar(0, 'EMPTY', bar_w=bar_w), _pause(False), _speed(1.0))
+            idx += 1
+            t += dt
+        self.assertFalse(c.calibrator._anchored)
+        # 修复后 #1 EMPTY 单步在 40ms 暂停落定窗后已平滑进位为 1（calibrator 仍未起锚）
+        self.assertEqual(c.elapsed, 1)
+
+        # #2 整段被 65ms 抖动跨过：下一拍直接仍是暂停态，但费用条已变成 TRACK(7)
+        t += 0.065
+        res = c.step(idx, t, _bar(7, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+        self.assertTrue(c.calibrator._anchored)
+        self.assertEqual(res.elapsed, 2,
+                         f'暂停态抖动跨过 #2 首次见 TRACK(7) 应补齐至 2，实得 {res.elapsed} ({res.elapsed_f:.3f})')
+        self.assertAlmostEqual(c.calibrator._frac_phase_f, 0.0, places=6)
+
+    def test_empty_tap_plateau_does_not_desync_next_bar_step_carry(self):
+        """连续多次空按停在 203px（f=28）不导致校准器超前脱节，随后的 203->210 短步进 0.3f 精确进位 +1。"""
+        bar_w = 218
+        bar_wf = 218.1905
+        dt_pause = 1.0 / 60.0
+        dt_short = 0.010  # 10ms = 0.30 逻辑帧
+        c = ClockFirstCounter(bar_w=bar_w, fps=60.0, bar_width_frac=bar_wf,
+                              visible_w=bar_w, frames_per_cost=30.0)
+        t = 0.0
+        idx = 0
+        # 暂停起锚于 fill=203（f=28），再把已计帧数设到 28 对齐真实场景
+        for _ in range(8):
+            c.step(idx, t, _bar(203, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+            idx += 1
+            t += dt_pause
+        c.clock.adopt(28, 28.0)
+
+        # 连续 4 次空按停在 203px（累计 1.2f > 1 帧，若不防超前/不回拨则会推跨 f=29 边界）
+        for _ in range(4):
+            c.step(idx, t, _bar(203, 'TRACK', bar_w=bar_w), _pause(True), _speed(1.0))
+            idx += 1
+            t += dt_short
+            for _ in range(8):
+                c.step(idx, t, _bar(203, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+                idx += 1
+                t += dt_pause
+
+        # 紧接着真正的 #31 短步进：203 -> 210（仅 10ms = 0.30 帧，延迟 1 拍渲染出 210）
+        c.step(idx, t, _bar(203, 'TRACK', bar_w=bar_w), _pause(True), _speed(1.0))
+        idx += 1
+        t += dt_short
+        for _ in range(8):
+            c.step(idx, t, _bar(210, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+            idx += 1
+            t += dt_pause
+
+        self.assertEqual(c.elapsed, 29,
+                         f'连续空按后 203->210 短步进应精确到 29，实得 {c.elapsed} ({c.elapsed_f:.3f})')
+
+        # 紧接着 #32 回卷步进：210 -> EMPTY(0)（10ms 短窗），应精确进位到 30
+        c.step(idx, t, _bar(210, 'TRACK', bar_w=bar_w), _pause(True), _speed(1.0))
+        idx += 1
+        t += dt_short
+        for _ in range(8):
+            c.step(idx, t, _bar(0, 'EMPTY', bar_w=bar_w), _pause(False), _speed(1.0))
+            idx += 1
+            t += dt_pause
+
+        self.assertEqual(c.elapsed, 30,
+                         f'#32 (210->EMPTY) 短步进应精确到 30，实得 {c.elapsed} ({c.elapsed_f:.3f})')
+
+    def test_120fpc_start_deadzone_short_live_steps_count_1_to_6_smoothly(self):
+        """120fpc 开局 B01..B06 仅 11ms 实机短窗（前 4 帧死区 + 第 5 帧 3px 起锚 + 第 6 帧 5px）依次精确计数 1..6。"""
+        bar_w = 218
+        bar_wf = 218.1905
+        dt_pause = 1.0 / 60.0
+        dt_short = 0.011  # 11ms = 0.33 逻辑帧（复现实机 20.04.16.02.mp4）
+        c = ClockFirstCounter(bar_w=bar_w, fps=60.0, bar_width_frac=bar_wf,
+                              visible_w=bar_w, frames_per_cost=120.0)
+        c.mark_zero_start(0)
+        t = 0.0
+        idx = 0
+        for _ in range(10):
+            c.step(idx, t, _bar(0, 'EMPTY', bar_w=bar_w), _pause(False), _speed(1.0))
+            idx += 1
+            t += dt_pause
+
+        seq = [
+            ('EMPTY', 0),  # B01 -> k=1
+            ('EMPTY', 0),  # B02 -> k=2
+            ('EMPTY', 0),  # B03 -> k=3
+            ('EMPTY', 1),  # B04 -> k=4 (<2px 死区)
+            ('TRACK', 3),  # B05 -> k=5 (首次可见白条 3px 起锚)
+            ('TRACK', 5),  # B06 -> k=6
+        ]
+        cur_state, cur_fill = 'EMPTY', 0
+        got = []
+        for next_state, next_fill in seq:
+            c.step(idx, t, _bar(cur_fill, cur_state, bar_w=bar_w), _pause(True), _speed(1.0))
+            idx += 1
+            t += dt_short
+            for _ in range(12):  # 200ms 暂停观察窗
+                c.step(idx, t, _bar(next_fill, next_state, bar_w=bar_w), _pause(False), _speed(1.0))
+                idx += 1
+                t += dt_pause
+            cur_state, cur_fill = next_state, next_fill
+            got.append(c.elapsed)
+
+        self.assertEqual(got, [1, 2, 3, 4, 5, 6], f'120fpc 开局 6 步应严格依次计为 1..6，实得 {got}')
+        self.assertTrue(c.calibrator._anchored)
+        self.assertEqual(c.calibrator.timing.frames_since_cycle_start, 6)
+
+    def test_240fpc_second_cycle_deadzone_and_plateau_short_steps_stay_synced(self):
+        """已起锚 240fpc 跨周期进入死区及双帧平段（w=8）时，短窗单步平滑 +1 且与校准器同步、不引发后续刹车。"""
+        bar_w = 218
+        bar_wf = 218.1905
+        dt_pause = 1.0 / 60.0
+        dt_short = 0.011
+        c = ClockFirstCounter(bar_w=bar_w, fps=60.0, bar_width_frac=bar_wf,
+                              visible_w=bar_w, frames_per_cost=120.0)
+        c.set_negative_override(True)
+        # 在 240fpc 末帧起锚后，做短步回卷并连续推进 12 步（覆盖 k=0..8 EMPTY 死区 + 首个双帧平台）
+        t = 0.0
+        idx = 0
+        timing = CostTiming(required=required_from_frames(120.0))
+        for _ in range(239):
+            timing.advance_one_frame(SPEED_NEGATIVE)
+        last_w = min(synthesized_width(bar_w, bar_wf, timing.phase()), bar_w)
+        for _ in range(8):
+            c.step(idx, t, _bar(last_w, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+            idx += 1
+            t += dt_pause
+        self.assertTrue(c.calibrator._anchored)
+
+        # 找首个 240fpc 双帧平段宽度验证
+        plateau_w = None
+        probe_t = CostTiming(required=required_from_frames(120.0))
+        prev_w = -1
+        for k in range(30):
+            w = min(synthesized_width(bar_w, bar_wf, probe_t.phase()), bar_w)
+            if w >= 2 and w == prev_w and plateau_w is None:
+                plateau_w = (k, w)
+            prev_w = w
+            probe_t.advance_one_frame(SPEED_NEGATIVE)
+        self.assertIsNotNone(plateau_w)
+
+        cur_state, cur_fill = 'TRACK', last_w
+        got = []
+        for _ in range(12):
+            timing.advance_one_frame(SPEED_NEGATIVE)
+            next_w = min(synthesized_width(bar_w, bar_wf, timing.phase()), bar_w)
+            next_state = 'EMPTY' if next_w < 2 else 'TRACK'
+            c.step(idx, t, _bar(cur_fill, cur_state, bar_w=bar_w), _pause(True), _speed(1.0))
+            idx += 1
+            t += dt_short
+            for _ in range(12):
+                c.step(idx, t, _bar(next_w, next_state, bar_w=bar_w), _pause(False), _speed(1.0))
+                idx += 1
+                t += dt_pause
+            cur_state, cur_fill = next_state, next_w
+            got.append(c.elapsed)
+
+        self.assertEqual(got, list(range(1, 13)), f'回卷后 12 步（含 9 帧死区）应平滑计 1..12，实得 {got}')
+        self.assertAlmostEqual(c.clock._brake_f, 0.0, places=6)
+
+        # 再验证双帧平段（如 w=8，两连续步同宽）：起锚在第一帧后，第二步仍停在同一 w 时精确 +1，不挂刹车
+        c2 = ClockFirstCounter(bar_w=bar_w, fps=60.0, bar_width_frac=bar_wf,
+                               visible_w=bar_w, frames_per_cost=120.0)
+        c2.set_negative_override(True)
+        _, pw = plateau_w
+        t = 0.0
+        idx = 0
+        for _ in range(8):
+            c2.step(idx, t, _bar(pw, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+            idx += 1
+            t += dt_pause
+        self.assertTrue(c2.calibrator.is_plateau_frame(pw, True))
+        c2.step(idx, t, _bar(pw, 'TRACK', bar_w=bar_w), _pause(True), _speed(1.0))
+        idx += 1
+        t += dt_short
+        for _ in range(12):
+            c2.step(idx, t, _bar(pw, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+            idx += 1
+            t += dt_pause
+        self.assertEqual(c2.elapsed, 1, f'240fpc 双帧平段短窗单步应计 +1，实得 {c2.elapsed}')
+        self.assertAlmostEqual(c2.clock._brake_f, 0.0, places=6)
+
+    def test_30fpc_empty_tap_not_broken_by_deadzone_settle(self):
+        """30fpc 非死区、非平段（如 fill=82 -> 82）的空按不应触发死区/平段补齐。"""
+        bar_w = 218
+        bar_wf = 218.1905
+        dt_pause = 1.0 / 60.0
+        dt_short = 0.011
+        c = ClockFirstCounter(bar_w=bar_w, fps=60.0, bar_width_frac=bar_wf,
+                              visible_w=bar_w, frames_per_cost=30.0)
+        t = 0.0
+        idx = 0
+        for _ in range(8):
+            c.step(idx, t, _bar(82, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+            idx += 1
+            t += dt_pause
+        self.assertFalse(c.calibrator.is_plateau_frame(82, False))
+
+        c.step(idx, t, _bar(82, 'TRACK', bar_w=bar_w), _pause(True), _speed(1.0))
+        idx += 1
+        t += dt_short
+        for _ in range(10):
+            c.step(idx, t, _bar(82, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+            idx += 1
+            t += dt_pause
+        self.assertEqual(c.elapsed, 0, f'30fpc 82px 空按不得误进位为 1，实得 {c.elapsed}')
+        self.assertGreater(c.clock._brake_f, 0.0)
+
+    def test_bullet_time_stationary_taps_before_wrap_no_double_jump_to_121(self):
+        """120fpc 挂钟略偏快 (+2%) 下在满条前连续子弹时间静止点按，校准器绝不静默回拨导致回卷跳成 121。"""
+        bar_w = 218
+        bar_wf = 218.1905
+        c = ClockFirstCounter(bar_w=bar_w, fps=120.0, bar_width_frac=bar_wf,
+                              visible_w=bar_w, frames_per_cost=120.0)
+        c.mark_zero_start(0)
+        timing = CostTiming(required=required_from_frames(120.0))
+        t = 0.0
+        idx = 0
+        dt = 1.0 / 120.0
+        scale = 1.02
+
+        # 先 1X 运行 115 逻辑帧（走过周期初段并进入接近满条）
+        for k in range(115):
+            cur_w = min(synthesized_width(bar_w, bar_wf, timing.phase()), bar_w)
+            cur_st = 'EMPTY' if cur_w < 2 else 'TRACK'
+            for _ in range(4):  # 120Hz 下 4 拍 = 1 逻辑帧 @ 30fps
+                c.step(idx, t * scale, _bar(cur_w, cur_st, bar_w=bar_w), _pause(True), _speed(1.0))
+                idx += 1
+                t += dt
+            timing.advance_one_frame(SPEED_NORMAL)
+
+        # 切入子弹时间（6 fps，每逻辑帧 20 拍 @120Hz）并在 210..217 间伴随多次短暂暂停点按
+        for k in range(115, 120):
+            cur_w = min(synthesized_width(bar_w, bar_wf, timing.phase()), bar_w)
+            for _ in range(5):
+                # 连续短跑 2 拍 + 暂停 4 拍（子弹时间同一像素跨 20 拍不移动）
+                for _ in range(2):
+                    c.step(idx, t * scale, _bar(cur_w, 'TRACK', bar_w=bar_w),
+                           _pause(True), _speed(float('nan'), has_digit=False, bullet=True))
+                    idx += 1
+                    t += dt
+                for _ in range(4):
+                    c.step(idx, t * scale, _bar(cur_w, 'TRACK', bar_w=bar_w),
+                           _pause(False), _speed(float('nan'), has_digit=False, bullet=True))
+                    idx += 1
+                    t += dt
+            timing.advance_one_frame(SPEED_NORMAL)
+
+        # 第 120 帧回卷到 EMPTY(0) 并暂停稳住
+        for _ in range(8):
+            c.step(idx, t * scale, _bar(0, 'EMPTY', bar_w=bar_w),
+                   _pause(False), _speed(float('nan'), has_digit=False, bullet=True))
+            idx += 1
+            t += dt
+
+        self.assertLessEqual(c.elapsed, 120,
+                             f'满条回卷不应因校准器静默失步跳成 121，实得 {c.elapsed} ({c.elapsed_f:.3f})')
+        self.assertEqual(c.elapsed, 120,
+                         f'回卷后应精准停在 120，实得 {c.elapsed} ({c.elapsed_f:.3f})')
+
+    def test_slow_clock_wrap_completes_to_120_not_119_98(self):
+        """120fpc 挂钟偏慢 (-2%) 在 118.98 (cyc=118) 触发满条回卷时，精确补齐 1.02 帧至 120 (cyc=0) 而非卡在 119.98。"""
+        bar_w = 218
+        bar_wf = 218.1905
+        c = ClockFirstCounter(bar_w=bar_w, fps=120.0, bar_width_frac=bar_wf,
+                              visible_w=bar_w, frames_per_cost=120.0)
+        # 在 cyc=118, TRACK=215 起锚并模拟偏慢挂钟落在 118.98
+        dt = 1.0 / 60.0
+        t = 0.0
+        idx = 0
+        for _ in range(4):
+            c.step(idx, t, _bar(215, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+            idx += 1
+            t += dt
+        self.assertTrue(c.calibrator._anchored)
+        self.assertEqual(c.calibrator.timing.frames_since_cycle_start, 118)
+        c.clock.adopt(118, 118.98)
+        c.calibrator._frac_phase_f = 0.98
+
+        # 在 k=118 跑一小拍即回暂停并发生回卷 -> EMPTY(0)（对应 120 周期第 0 帧）
+        c.step(idx, t, _bar(215, 'TRACK', bar_w=bar_w),
+               _pause(True), _speed(float('nan'), has_digit=False, bullet=True))
+        idx += 1
+        t += 0.016
+        for _ in range(6):
+            c.step(idx, t, _bar(0, 'EMPTY', bar_w=bar_w),
+                   _pause(False), _speed(float('nan'), has_digit=False, bullet=True))
+            idx += 1
+            t += dt
+
+        self.assertEqual(c.elapsed, 120,
+                         f'偏慢挂钟回卷应补齐至 120（非 119.98），实得 {c.elapsed} ({c.elapsed_f:.3f})')
+        self.assertEqual(c.calibrator.timing.frames_since_cycle_start, 0,
+                         '回卷后校准器相位应落入新周期第 0 帧')
+
+    def test_wrap_empty_priority_over_slow_clock_continuous_running(self):
+        """连续运行态发生 TRACK(216)->EMPTY(0) 回卷时，直接以条空边界为准吸附到 120（不依赖暂停与阻尼）。"""
+        bar_w = 218
+        bar_wf = 218.1905
+        for start_cyc, start_elf in ((119, 119.70), (118, 118.45)):
+            c = ClockFirstCounter(bar_w=bar_w, fps=60.0, bar_width_frac=bar_wf,
+                                  visible_w=bar_w, frames_per_cost=120.0)
+            c.step(0, 0.0, _bar(216, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+            t_cur = CostTiming(required=required_from_frames(120.0))
+            for _ in range(start_cyc):
+                t_cur.advance_one_frame(SPEED_NORMAL)
+            c.calibrator.timing = t_cur
+            c.calibrator._frac_phase_f = start_elf - start_cyc
+            c.clock.adopt(int(start_elf), start_elf)
+
+            res = c.step(1, 0.008, _bar(0, 'EMPTY', bar_w=bar_w), _pause(True), _speed(1.0))
+            self.assertEqual(res.elapsed, 120, f'start={start_elf} 回卷应直跳 120，实得 {res.elapsed}')
+            self.assertAlmostEqual(res.elapsed_f, 120.0, places=3)
+            self.assertEqual(c.calibrator.timing.frames_since_cycle_start, 0)
+            self.assertAlmostEqual(c.calibrator._frac_phase_f, 0.0, places=4)
+
+    def test_wrap_empty_priority_rem_wrap_2_post_pause_no_125_cap(self):
+        """复现 23.28.52.10：cyc=118 满条前短步进 +0.45 切回暂停见 EMPTY(0)，绕过 1.25 截断直达 120。"""
+        bar_w = 218
+        bar_wf = 218.1905
+        dt_pause = 1.0 / 60.0
+        c = ClockFirstCounter(bar_w=bar_w, fps=60.0, bar_width_frac=bar_wf,
+                              visible_w=bar_w, frames_per_cost=120.0)
+        t = 0.0
+        idx = 0
+        for _ in range(6):
+            c.step(idx, t, _bar(216, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+            idx += 1
+            t += dt_pause
+        t_118 = CostTiming(required=required_from_frames(120.0))
+        for _ in range(118):
+            t_118.advance_one_frame(SPEED_NORMAL)
+        c.calibrator.timing = t_118
+        c.calibrator._frac_phase_f = 0.0
+        c.clock.adopt(118, 118.0)
+
+        # 运行 15ms (0.45 帧) 后切回暂停并在第 1 拍即见 EMPTY(0)
+        c.step(idx, t, _bar(216, 'TRACK', bar_w=bar_w), _pause(True), _speed(1.0))
+        idx += 1
+        t += 0.015
+        for _ in range(6):
+            c.step(idx, t, _bar(0, 'EMPTY', bar_w=bar_w), _pause(False), _speed(1.0))
+            idx += 1
+            t += dt_pause
+
+        self.assertEqual(c.elapsed, 120, f'应精确停在 120，实得 {c.elapsed} ({c.elapsed_f:.3f})')
+        self.assertAlmostEqual(c.elapsed_f, 120.0, places=4)
+        self.assertEqual(c.calibrator.timing.frames_since_cycle_start, 0)
+
+    def test_wrap_empty_fast_clock_overshoot_brakes_without_regression(self):
+        """连续运行偏快挂钟超前跨入新周期（cyc=1, 121.25）时见满条->空条，回拨参考并挂刹车且不倒退。"""
+        bar_w = 218
+        bar_wf = 218.1905
+        c = ClockFirstCounter(bar_w=bar_w, fps=60.0, bar_width_frac=bar_wf,
+                              visible_w=bar_w, frames_per_cost=120.0)
+        c.step(0, 0.0, _bar(216, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+        # 人为制造挂钟与校准器同步偏快至 121.25（cyc=1, cfr=0.25）
+        t_over = CostTiming(required=required_from_frames(120.0))
+        for _ in range(121):
+            t_over.advance_one_frame(SPEED_NORMAL)
+        c.calibrator.timing = t_over
+        c.calibrator._frac_phase_f = 0.25
+        c.clock.adopt(121, 121.25)
+
+        res = c.step(1, 0.016, _bar(0, 'EMPTY', bar_w=bar_w), _pause(True), _speed(1.0))
+        self.assertGreaterEqual(res.elapsed, 121)
+        self.assertGreaterEqual(res.elapsed_f, 121.25)
+        self.assertEqual(c.calibrator.timing.frames_since_cycle_start, 0)
+        self.assertGreater(c.clock._brake_f, 0.5)
+        cal_total = (
+            c.calibrator.timing.cycles * 120
+            + c.calibrator.timing.frames_since_cycle_start
+            + c.calibrator._frac_phase_f
+        )
+        self.assertAlmostEqual(c.clock.total_f - c.clock._brake_f, cal_total, places=4)
+
+    def test_deadzone_anchor_and_track_step_fwd_keep_clock_calibrator_synced(self):
+        """开局偏快死区起锚 + 短步 track_step_fwd 均保持 clock - brake == calibrator 严格同步。"""
+        bar_w = 218
+        bar_wf = 218.1905
+        dt_pause = 1.0 / 60.0
+        c = ClockFirstCounter(bar_w=bar_w, fps=60.0, bar_width_frac=bar_wf,
+                              visible_w=bar_w, frames_per_cost=120.0)
+        c.mark_zero_start(0)
+        t = 0.0
+        idx = 0
+        # 开局死区跑到 5.50 帧，然后在 pause 下看到 3px（k=5 起锚点）
+        for _ in range(5):
+            c.step(idx, t, _bar(0, 'EMPTY', bar_w=bar_w), _pause(False), _speed(1.0))
+            idx += 1
+            t += dt_pause
+        for _ in range(12):
+            c.step(idx, t, _bar(0, 'EMPTY', bar_w=bar_w), _pause(True), _speed(1.0))
+            idx += 1
+            t += 0.01528  # ~5.50 帧后
+        for _ in range(4):
+            c.step(idx, t, _bar(3, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+            idx += 1
+            t += dt_pause
+        self.assertTrue(c.calibrator._anchored)
+        self.assertEqual(c.calibrator.timing.frames_since_cycle_start, 5)
+        self.assertAlmostEqual(
+            c.clock.total_f - c.clock._brake_f,
+            5.0 + c.calibrator._frac_phase_f,
+            places=4,
+        )
+
+        # 验证 track_step_fwd：在 cyc=114 (209px), total_f=115.50 时推到 210px（cyc=115），同步不漂移
+        t_114 = CostTiming(required=required_from_frames(120.0))
+        for _ in range(114):
+            t_114.advance_one_frame(SPEED_NORMAL)
+        c.calibrator.timing = t_114
+        c.calibrator._frac_phase_f = 0.0
+        c.clock.adopt(114, 114.0)
+        for _ in range(4):
+            c.step(idx, t, _bar(209, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+            idx += 1
+            t += dt_pause
+        c.step(idx, t, _bar(209, 'TRACK', bar_w=bar_w), _pause(True), _speed(1.0))
+        idx += 1
+        t += 0.0167  # ~0.50 帧
+        for _ in range(4):
+            c.step(idx, t, _bar(210, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+            idx += 1
+            t += dt_pause
+        cal_total = c.calibrator.timing.frames_since_cycle_start + c.calibrator._frac_phase_f
+        self.assertAlmostEqual(c.clock.total_f - c.clock._brake_f, cal_total, places=4)
+
+    def test_auto_unlocked_wrap_empty_rounds_up_half_frame(self):
+        """auto 未锁档（纯挂钟）期间遇到 TRACK(216)->EMPTY(0) 时，.50+ 向上落定整帧而 <0.50 保持不变。"""
+        bar_w = 218
+        bar_wf = 218.1905
+        # Case 1: 119.70 -> 120.0
+        c1 = ClockFirstCounter(bar_w=bar_w, fps=60.0, bar_width_frac=bar_wf,
+                               visible_w=bar_w, frames_per_cost=30.0,
+                               calibration_enabled=False)
+        c1.step(0, 0.0, _bar(216, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+        c1.clock.adopt(119, 119.70)
+        res1 = c1.step(1, 0.004, _bar(0, 'EMPTY', bar_w=bar_w), _pause(True), _speed(1.0))
+        self.assertEqual(res1.elapsed, 120)
+        self.assertAlmostEqual(res1.elapsed_f, 120.0, places=3)
+
+        # Case 2: 120.20 -> 保持 120.20 (+0.008*30 = 120.44)
+        c2 = ClockFirstCounter(bar_w=bar_w, fps=60.0, bar_width_frac=bar_wf,
+                               visible_w=bar_w, frames_per_cost=30.0,
+                               calibration_enabled=False)
+        c2.step(0, 0.0, _bar(216, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+        c2.clock.adopt(120, 120.20)
+        res2 = c2.step(1, 0.008, _bar(0, 'EMPTY', bar_w=bar_w), _pause(True), _speed(1.0))
+        self.assertEqual(res2.elapsed, 120)
+        self.assertAlmostEqual(res2.elapsed_f, 120.44, places=3)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1126,7 +1126,8 @@ class VideoMonitor(LiveMonitor):
         self._clock = clock
         super().__init__(source.layout, exe='(录像：%s)' % os.path.basename(source.path),
                          rate=rate, templates=templates, csv_path=csv_path,
-                         cost_rate=cost_rate, ui_scaler=source.ui_scaler)
+                         cost_rate=cost_rate, ui_scaler=source.ui_scaler,
+                         engine='pixel')
         self.build_layout = self.base_layout
         self._sync_counter_fps()
 

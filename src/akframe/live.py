@@ -29,10 +29,14 @@ from .features import (RoiMemo, fill_run, read_bar, read_pause, read_sign,
                        read_speed)
 from .geometry import UI_SCALER_DEFAULT, Layout, Rect, layout_for, union_rect
 from .cost_rate import RateEstimator
+from .engine import ClockFirstCounter
+from .log import get_logger
 from .settings import DEFAULT_FRAMES_PER_COST, negative_override, parse_negative
 from .state import CSV_HEADER, LOGICAL_FPS, Counter, FrameResult
 from .win32 import (ScreenGrabber, WindowInfo, arknights_ui_scaler, client_rect,
                     find_window, is_minimized, to_gray)
+
+_log = get_logger(__name__)
 
 
 def _default_build_layout(w: int, h: int) -> Layout:
@@ -53,10 +57,9 @@ SNAP_MIN_RUN = 6    # 白块短于这么多列当噪声
 SNAP_FRAMES = 6     # 一次吸附最多抓几拍等白块出现
 SNAP_EVERY = 8      # 采样循环里每隔多少拍试一次（没读到白块就下拍再来）
 
-# 采样线程优先级：低于正常。计数器是**旁路观察者**，游戏才是前台；两边同时要 CPU
-# 时让游戏先跑。实测 120Hz 抓屏约 28% 单核，降到 below-normal 不会减少总工作量，
-# 但能把「游戏掉帧」的体感压下去（Windows 的优先级只影响争抢时的排队顺序）。
-THREAD_PRIORITY_BELOW_NORMAL = -1
+# 采样线程优先级：正常优先级。避免在游戏/录屏高负载时因 below-normal 遭遇
+# Windows 调度饥饿，产生 50~80ms 抓屏抖动而整段跨过 16.7ms/33.3ms 单帧步进。
+THREAD_PRIORITY_NORMAL = 0
 
 
 @dataclass
@@ -95,14 +98,14 @@ class LiveStats:
     last_error_t: float = 0.0
 
 
-def _lower_current_thread_priority() -> None:
-    """把当前线程降到 below-normal；失败就算了（不是致命问题）。"""
+def _set_normal_thread_priority() -> None:
+    """保持采样线程为正常优先级，避免高负载下调度饥饿；失败就算了（不是致命问题）。"""
     try:
         k32 = ctypes.WinDLL('kernel32', use_last_error=True)
         k32.GetCurrentThread.restype = ctypes.c_void_p
         k32.SetThreadPriority.argtypes = [ctypes.c_void_p, ctypes.c_int]
         k32.SetThreadPriority.restype = ctypes.c_int
-        k32.SetThreadPriority(k32.GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL)
+        k32.SetThreadPriority(k32.GetCurrentThread(), THREAD_PRIORITY_NORMAL)
     except Exception:                        # noqa: BLE001
         pass
 
@@ -139,11 +142,12 @@ class LiveMonitor:
                  title: str = None, pid: int = None, rate: float = 120.0,
                  templates=(), csv_path: str = None, build_layout=None,
                  cost_rate=DEFAULT_FRAMES_PER_COST, ui_scaler: float = None,
-                 negative: str = 'auto'):
+                 negative: str = 'auto', engine: str = 'clock_first'):
         self.exe = exe
         self.title = title
         self.pid = pid
         self.rate = float(rate)
+        self.engine = str(engine or 'clock_first')
         self.templates = list(templates)
         self.build_layout = build_layout or _default_build_layout
         # None = 用注册表里的游戏 UI 缩放（和 _default_build_layout 同一个来源）
@@ -172,6 +176,7 @@ class LiveMonitor:
         self.rate_estimate = None  # 最近一次识别结果（界面显示用）
         self._rate_locked = False  # 已经认准过速率就不再改（防两段样本来回翻）
         self._csv_path = csv_path
+        self._lock = threading.RLock()
         self._stop = threading.Event()
         self._thread = None
         self._t0 = time.perf_counter()
@@ -199,32 +204,34 @@ class LiveMonitor:
 
     def set_layout(self, layout: Layout, keep_elapsed: bool = True) -> None:
         """换布局（窗口缩放、人工校准后）。会重建外接矩形和计数器。"""
-        layout.validate()
-        # 只留引用，最后一并 adopt 过去：**不能只搬 elapsed**，理由见 Counter.adopt
-        old = self.counter if keep_elapsed else None
-        manual = _manual_cost_rate(self.cost_rate)
-        self.layout = layout
-        # 减号扫描框也一起框进外接矩形：它落在「条到按钮」这条竖直带里，
-        # 实测（1905x1085）外接矩形一点没变，等于白捡（见 geometry.sign_rect）。
-        self._union = union_rect([layout.bar, layout.pause, layout.speed, layout.sign])
-        self.counter = Counter(layout.model_bar_w, fps=max(1.0, self.rate or 60.0),
-                               frames_per_cost=manual or DEFAULT_FRAMES_PER_COST,
-                               bar_width_frac=layout.bar_width_f, visible_w=layout.bar.w)
-        if old is not None:
-            self.counter.adopt(old)
-        self.counter.resync()
-        self.counter.set_manual_pause(self.manual_pause)
-        self.counter.set_negative_override(negative_override(self.negative_mode))
-        self._apply_cost_rate()
-        # 外接矩形变了，之前按尺寸缓存的 DIB 不再需要（ScreenGrabber 自己按尺寸复用）。
-        # 必须 close，不能只把引用置 None：DIB / GDI 句柄不是 Python 管的，丢了引用
-        # 也不会自己还给系统（实测一个抓屏器漏 3 个 GDI + 约 2 MB）。
-        self._close_grabber()
-        # 换 ROI = 旧结论作废（像素虽然会变，但形状/尺寸也可能变，直接清掉更稳）
-        for memo in (getattr(self, '_pause_memo', None),
-                     getattr(self, '_speed_memo', None)):
-            if memo is not None:
-                memo.clear()
+        with self._lock:
+            layout.validate()
+            # 只留引用，最后一并 adopt 过去：**不能只搬 elapsed**，理由见 Counter.adopt
+            old = self.counter if keep_elapsed else None
+            manual = _manual_cost_rate(self.cost_rate)
+            self.layout = layout
+            # 减号扫描框也一起框进外接矩形：它落在「条到按钮」这条竖直带里，
+            # 实测（1905x1085）外接矩形一点没变，等于白捡（见 geometry.sign_rect）。
+            self._union = union_rect([layout.bar, layout.pause, layout.speed, layout.sign])
+            counter_cls = ClockFirstCounter if self.engine == 'clock_first' else Counter
+            self.counter = counter_cls(layout.model_bar_w, fps=max(1.0, self.rate or 60.0),
+                                       frames_per_cost=manual or DEFAULT_FRAMES_PER_COST,
+                                       bar_width_frac=layout.bar_width_f, visible_w=layout.bar.w)
+            if old is not None:
+                self.counter.adopt(old)
+            self.counter.resync()
+            self.counter.set_manual_pause(self.manual_pause)
+            self.counter.set_negative_override(negative_override(self.negative_mode))
+            self._apply_cost_rate()
+            # 外接矩形变了，之前按尺寸缓存的 DIB 不再需要（ScreenGrabber 自己按尺寸复用）。
+            # 必须 close，不能只把引用置 None：DIB / GDI 句柄不是 Python 管的，丢了引用
+            # 也不会自己还给系统（实测一个抓屏器漏 3 个 GDI + 约 2 MB）。
+            self._close_grabber()
+            # 换 ROI = 旧结论作废（像素虽然会变，但形状/尺寸也可能变，直接清掉更稳）
+            for memo in (getattr(self, '_pause_memo', None),
+                         getattr(self, '_speed_memo', None)):
+                if memo is not None:
+                    memo.clear()
 
     def snap_bar_left(self, layout: Layout, win: WindowInfo,
                       tries: int = SNAP_FRAMES) -> tuple:
@@ -295,12 +302,17 @@ class LiveMonitor:
             # 手工档：没有可认的，直接换档
             if self.counter is not None:
                 self.counter.set_frames_per_cost(manual)
+                if hasattr(self.counter, 'set_calibration_enabled'):
+                    self.counter.set_calibration_enabled(True)
             self.rate_est = None
             self._rate_locked = True
         else:
-            # 'auto'：认出来之前先按 30 算（和没有减费 tag 的关卡一致），认准了再换
+            # 'auto'：认出来之前先按 30 占位，且禁用费用条校准以纯挂钟运行，
+            # 防止 60/120 帧慢档在锁定前被默认 30 档的相位模型错误刹车。
             if self.counter is not None:
                 self.counter.set_frames_per_cost(DEFAULT_FRAMES_PER_COST)
+                if hasattr(self.counter, 'set_calibration_enabled'):
+                    self.counter.set_calibration_enabled(False)
             lay = self.layout
             self.rate_est = (None if lay is None else
                              RateEstimator(lay.model_bar_w, lay.bar_width_f, lay.bar.w))
@@ -309,11 +321,12 @@ class LiveMonitor:
 
     def set_manual_pause(self, on: bool) -> None:
         """开关「暂停计数」：数字按住不动，方便对着游戏逐段核对。"""
-        self.manual_pause = bool(on)
-        if self.counter is not None:
-            self.counter.set_manual_pause(self.manual_pause)
+        with self._lock:
+            self.manual_pause = bool(on)
+            if self.counter is not None:
+                self.counter.set_manual_pause(self.manual_pause)
 
-    def _track_cost_rate(self, bar) -> None:
+    def _track_cost_rate(self, bar, *, neg: bool = False) -> None:
         """顺手认回费速率：认准了就换 Counter 的 required（并把已数的帧按比例换算）。
 
         为什么认准了才换、而且只换一次：认错档位比不认更糟 —— 差一档会让绝对帧号
@@ -322,11 +335,13 @@ class LiveMonitor:
         """
         if self.rate_est is None or self._rate_locked:
             return
-        est = self.rate_est.feed(bar.fill, bar.state)
+        est = self.rate_est.feed(bar.fill, bar.state, neg=neg, occluded=bar.occluded)
         self.rate_estimate = est
         if est.conf == 'high' and est.frames_per_cost:
             if abs(est.frames_per_cost - self.counter.frames_per_cost) > 1e-9:
                 self.counter.set_frames_per_cost(est.frames_per_cost)
+            if hasattr(self.counter, 'set_calibration_enabled'):
+                self.counter.set_calibration_enabled(True)
             self._rate_locked = True
 
     def toggle_manual_pause(self) -> bool:
@@ -335,29 +350,30 @@ class LiveMonitor:
 
     def reset(self) -> None:
         """清零计数（不清空已写出的 CSV）。"""
-        if self.rate_est is not None:
-            self.rate_est.reset()
-        self.rate_estimate = None
-        if not _manual_cost_rate(self.cost_rate):
-            self._rate_locked = False
-        self._t0 = time.perf_counter()
-        self._idx = 0
-        self._hz_window.clear()
-        self.stats.unreadable_s = 0.0
-        self.stats.resyncs = 0
-        if self.layout:
-            self.set_layout(self.layout, keep_elapsed=False)
-        if self.counter is not None:
-            # 清零 = 「从这一刻起从 0 开始数」。下一次起锚只补清零**之后**才走的帧，
-            # 所以要把「清零这一刻条画到第几帧」交给计数器：万一清零时条还是空的
-            # （本费第 0 帧），清零之后走到「第一个像素」那 1 帧就必须记，
-            # 否则整段帧号从此差 1（用户报的「第零帧到第一帧记不到」）。
-            last = self.latest.result
-            fill = int(last.fill) if last is not None else None
-            self.counter.mark_zero_start(fill)
-            # 清零后「满条次数 / 上一个条空位置」也从 0 重新算。
-            self.counter.reset_cycle_stats()
-        self.rezero_latest()
+        with self._lock:
+            if self.rate_est is not None:
+                self.rate_est.reset()
+            self.rate_estimate = None
+            if not _manual_cost_rate(self.cost_rate):
+                self._rate_locked = False
+            self._t0 = time.perf_counter()
+            self._idx = 0
+            self._hz_window.clear()
+            self.stats.unreadable_s = 0.0
+            self.stats.resyncs = 0
+            if self.layout:
+                self.set_layout(self.layout, keep_elapsed=False)
+            if self.counter is not None:
+                # 清零 = 「从这一刻起从 0 开始数」。下一次起锚只补清零**之后**才走的帧，
+                # 所以要把「清零这一刻条画到第几帧」交给计数器：万一清零时条还是空的
+                # （本费第 0 帧），清零之后走到「第一个像素」那 1 帧就必须记，
+                # 否则整段帧号从此差 1（用户报的「第零帧到第一帧记不到」）。
+                last = self.latest.result
+                fill = int(last.fill) if last is not None else None
+                self.counter.mark_zero_start(fill)
+                # 清零后「满条次数 / 上一个条空位置」也从 0 重新算。
+                self.counter.reset_cycle_stats()
+            self.rezero_latest()
 
     def rezero_latest(self) -> None:
         """把缓存读数（latest.result）里的帧号按回 0。
@@ -397,6 +413,10 @@ class LiveMonitor:
         return self.window
 
     def _sample(self) -> LiveUpdate:
+        with self._lock:
+            return self._sample_locked()
+
+    def _sample_locked(self) -> LiveUpdate:
         self._idx += 1
         # 时间戳先算好：下面几条「读不到画面」的早退分支也要用它
         # （之前这里是未定义变量，窗口一最小化就 NameError，采样线程直接死掉）
@@ -418,7 +438,8 @@ class LiveMonitor:
             self._snap_try += 1
             if self._snap_try >= SNAP_EVERY:
                 self._snap_try = 0
-                snapped, why = self.snap_bar_left(self.layout, win)
+                # 在线采样路径单拍只试 1 帧，避免同步连抓多帧造成 30~50ms 抖动
+                snapped, why = self.snap_bar_left(self.layout, win, tries=1)
                 if why:
                     self.snap_note = why
                     self._snap_pending = False
@@ -430,7 +451,32 @@ class LiveMonitor:
         lay = self.layout
         u = self._union
         t_grab = time.perf_counter()
-        full = self._grabber.grab_bgra(x + u.x, y + u.y, u.w, u.h)
+        rel_rects = [
+            (r.x - u.x, r.y - u.y, r.w, r.h)
+            for r in (lay.bar, lay.pause, lay.speed, lay.sign)
+        ]
+        if hasattr(self._grabber, 'grab_rois'):
+            bar_bgra, pause_bgra, speed_bgra, sign_bgra = self._grabber.grab_rois(
+                x + u.x, y + u.y, u.w, u.h, rel_rects, bgra=True
+            )
+            bar_img = to_gray(bar_bgra)
+            pause_img = to_gray(pause_bgra)
+            speed_img = to_gray(speed_bgra)
+            sign_img = to_gray(sign_bgra)
+            bar_input = bar_bgra[:, :, :3]
+        else:
+            full = self._grabber.grab_bgra(x + u.x, y + u.y, u.w, u.h)
+
+            def cut(r) -> np.ndarray:
+                oy, ox = r.y - u.y, r.x - u.x
+                return full[oy:oy + r.h, ox:ox + r.w]
+
+            bar_patch = cut(lay.bar)
+            bar_img = to_gray(bar_patch)
+            pause_img = to_gray(cut(lay.pause))
+            speed_img = to_gray(cut(lay.speed))
+            sign_img = to_gray(cut(lay.sign))
+            bar_input = bar_patch[:, :, :3] if bar_patch.ndim == 3 else bar_img
         grab_ms = (time.perf_counter() - t_grab) * 1000.0
         # 时间戳取在抓屏之后：这一拍的像素内容就是这一刻左右从屏幕上取的
         now = time.perf_counter()
@@ -444,22 +490,7 @@ class LiveMonitor:
             self.stats.gap_max_ms = max(self._gap_window)
         self._last_grab_t = now
 
-        def cut(r) -> np.ndarray:
-            oy, ox = r.y - u.y, r.x - u.x
-            return full[oy:oy + r.h, ox:ox + r.w]
-
-        # 只把三个 ROI 转灰度，**不要**把整块外接矩形转一遍再切。
-        # 为什么：三个 ROI 加起来 6.8万像素，外接矩形 53万像素（条在右下、按钮在右上，
-        # 中间一大片全是空的）。实测 to_gray 整块 7.33 ms、三个 ROI 0.73 ms —— 差 6.6 ms，
-        # 而这一步的省下直接决定采样率：本机实时链路原来 8.9+7.0+1.2 ≈ 18 ms/拍 = 54.6 Hz，
-        # 改完 ≈ 11 ms/拍 = 90 Hz（用户要的「16ms 精度」是 60 Hz）。
-        # 结果完全一致（同一像素同一公式，已验证逐像素相等）。
-        bar_img = to_gray(cut(lay.bar))
-        pause_img = to_gray(cut(lay.pause))
-        speed_img = to_gray(cut(lay.speed))
-        sign_img = to_gray(cut(lay.sign))
-
-        bar = read_bar(bar_img, lay)
+        bar = read_bar(bar_input, lay)
         # 这两行是「像素没变就复用」：静止画面 / 重复采样时不再重算，也避免
         # 阈值边上的某一拍翻结论（见 features.RoiMemo）。
         pause = self._pause_memo.read(pause_img, read_pause, lay)
@@ -467,8 +498,8 @@ class LiveMonitor:
         # 局内负费：费用数字左边的减号。负费期间每逻辑帧只攒一半（一费 30 -> 60 帧），
         # 不认出来这一段会被数成一半，见 features.read_sign / state._pixel。
         sign = read_sign(sign_img, lay)
-        self._track_cost_rate(bar)
         res = self.counter.step(self._idx, t, bar, pause, speed, sign)
+        self._track_cost_rate(bar, neg=res.negative)
 
         note = ''
         if res.mode == 'manual-pause':
@@ -479,7 +510,8 @@ class LiveMonitor:
             # 帧操：采样这一瞬图标是「暂停」，但两次采样之间游戏跑过了、条动过了
             note = '暂停键=暂停，但费用条在动 —— 按费用条计数'
         elif res.negative:
-            note = '局内负费：每逻辑帧只攒一半，一费 60 逻辑帧'
+            fpc = float(self.counter.frames_per_cost) if self.counter is not None else DEFAULT_FRAMES_PER_COST
+            note = '局内负费：每逻辑帧只攒一半，一费 %d 逻辑帧' % int(round(fpc * 2.0))
         elif res.mode.startswith('clock'):
             note = '满费中，按挂钟 × 倍速估算（小数 = 不足一帧的余量）'
         elif res.warn == 'speed-unknown':
@@ -544,20 +576,22 @@ class LiveMonitor:
         换了进程、分辨率变了」这一类，缓存下来的窗口句柄和 DIB 全都不作数了。全部丢掉，
         下一拍 _resolve_window 会重新找一次窗口 —— 多数情况下不用人管就自己好了。
         """
-        self.stats.errors += 1
-        self.stats.last_error = '%s: %s' % (type(exc).__name__, exc)
-        self.stats.last_error_t = time.perf_counter() - self._t0
-        if misses == 1:
-            # 只在第一次失败时打完整栈：持续失败的话每拍打一遍会把控制台刷爆，
-            # 而打包后本来就没有控制台，所以 stats.last_error 还要留给界面显示。
-            traceback.print_exc()
-        self.window = None
-        self._close_grabber()
-        self._last_window_scan = 0.0
-        if self.counter is not None:
-            self.counter.resync()          # 相位不可信了，重新起锚，不猜
-        self.stats.resyncs += 1
-        self._unreadable_since = None
+        with self._lock:
+            self.stats.errors += 1
+            self.stats.last_error = '%s: %s' % (type(exc).__name__, exc)
+            self.stats.last_error_t = time.perf_counter() - self._t0
+            if misses == 1:
+                _log.exception('实时采样异常（首次）: %s', self.stats.last_error)
+                traceback.print_exc()
+            elif misses in (10, 50, 200):
+                _log.warning('实时采样连续异常第 %d 次: %s', misses, self.stats.last_error)
+            self.window = None
+            self._close_grabber()
+            self._last_window_scan = 0.0
+            if self.counter is not None:
+                self.counter.resync()          # 相位不可信了，重新起锚，不猜
+            self.stats.resyncs += 1
+            self._unreadable_since = None
         t = self.latest.t if self.latest is not None else 0.0
         self.latest = LiveUpdate(t, None, None, None, None, 0.0,
                                  '采样异常（连续第 %d 次）：%s' % (misses, self.stats.last_error),
@@ -582,7 +616,7 @@ class LiveMonitor:
         连续失败时稍微让出 CPU，别把核心烧在必然失败的循环上。
         """
         stop = stop or self._stop
-        _lower_current_thread_priority()
+        _set_normal_thread_priority()
         period = 1.0 / self.rate if self.rate > 0 else 0.0
         misses = 0
         while not stop.is_set():
@@ -692,13 +726,14 @@ class LiveMonitor:
 
     def _close_grabber(self) -> None:
         """关掉当前抓屏器并清空缓存。幂等，异常不外抛（关不掉也不能拦住退出）。"""
-        g = getattr(self, '_grabber', None)
-        self._grabber = None
-        if g is not None:
-            try:
-                g.close()
-            except Exception:                # noqa: BLE001
-                pass
+        with self._lock:
+            g = getattr(self, '_grabber', None)
+            self._grabber = None
+            if g is not None:
+                try:
+                    g.close()
+                except Exception:                # noqa: BLE001
+                    pass
 
     @property
     def alive(self) -> bool:
@@ -719,37 +754,39 @@ class LiveMonitor:
 
         返回一句给界面显示的结果。
         """
-        before = self.counter.elapsed if self.counter is not None else 0
-        # 1) 丢掉缓存，强制重新找窗口（理由同 _on_error）
-        self.window = None
-        self._close_grabber()
-        self._last_window_scan = 0.0
-        win = self._resolve_window()
-        if win is None:
-            note = '重新校准：没找到窗口（%s）—— 采样线程会继续等它回来' % self.exe
-        else:
-            try:
-                self.set_layout(self.build_layout(*win.client_size), keep_elapsed=True)
-                self._snap_pending = True
-                self._snap_try = SNAP_EVERY - 1     # 下一拍就试着按白块起点吸左端
-            except Exception as exc:                 # noqa: BLE001
-                note = '重新校准：按 %dx%d 重算 ROI 失败（%s: %s）' % (
-                    win.client[2], win.client[3], type(exc).__name__, exc)
+        with self._lock:
+            before = self.counter.elapsed if self.counter is not None else 0
+            # 1) 丢掉缓存，强制重新找窗口（理由同 _on_error）
+            self.window = None
+            self._close_grabber()
+            self._last_window_scan = 0.0
+            win = self._resolve_window()
+            if win is None:
+                note = '重新校准：没找到窗口（%s）—— 采样线程会继续等它回来' % self.exe
             else:
-                x, y, w, h = win.client
-                note = ('重新校准完成：客户区 %dx%d @(%d,%d)，已数的 %d 帧不变'
-                        % (w, h, x, y, before))
-        if self.counter is not None:
-            self.counter.resync()
-        # 2) 线程死了就拉起来 —— 这是「卡死之后点一下就活」的关键那一下
-        if not self.alive:
-            self.start(reset_clock=False)
-            note += '；采样线程已重启'
-        # 3) 清掉上一次的异常记录，界面回到干净状态
-        self.stats.errors = 0
-        self.stats.last_error = ''
-        self.stats.last_error_t = 0.0
-        return note
+                try:
+                    self.set_layout(self.build_layout(*win.client_size), keep_elapsed=True)
+                    self._snap_pending = True
+                    self._snap_try = SNAP_EVERY - 1     # 下一拍就试着按白块起点吸左端
+                except Exception as exc:                 # noqa: BLE001
+                    note = '重新校准：按 %dx%d 重算 ROI 失败（%s: %s）' % (
+                        win.client[2], win.client[3], type(exc).__name__, exc)
+                else:
+                    x, y, w, h = win.client
+                    note = ('重新校准完成：客户区 %dx%d @(%d,%d)，已数的 %d 帧不变'
+                            % (w, h, x, y, before))
+            if self.counter is not None:
+                self.counter.resync()
+            # 2) 线程死了就拉起来 —— 这是「卡死之后点一下就活」的关键那一下
+            if not self.alive:
+                self.start(reset_clock=False)
+                note += '；采样线程已重启'
+            # 3) 清掉上一次的异常记录，界面回到干净状态
+            self.stats.errors = 0
+            self.stats.last_error = ''
+            self.stats.last_error_t = 0.0
+            _log.info(note)
+            return note
 
     # ---------- CSV 记录 ----------
 

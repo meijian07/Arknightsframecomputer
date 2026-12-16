@@ -89,6 +89,21 @@ class CostTiming:
             return True
         return False
 
+    def rewind_one_frame(self, speed: int) -> bool:
+        """回退一个逻辑帧（advance_one_frame 的逆操作）。返回 True 表示跨回上一周期。"""
+        self.accumulator -= speed
+        if self.frames_since_cycle_start > 0:
+            self.frames_since_cycle_start -= 1
+        if self.required > 0 and self.accumulator + EPSILON_RAW < 0:
+            self.accumulator += self.required
+            if self.cycles > 0:
+                self.cycles -= 1
+            self.frames_since_cycle_start = max(
+                0, int(round(self.accumulator / max(1, speed)))
+            )
+            return True
+        return False
+
     def phase(self) -> float:
         """当前相位 0..1，也就是费用条应该画到多满。
 

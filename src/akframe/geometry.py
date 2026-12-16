@@ -440,6 +440,9 @@ def measured_for(width: int, height: int):
     want = ui_scale(width, height)
     best = None
     for k, rec in table.items():
+        # 带非零右边距的条目属于特定带边框/裁边窗口的实测，不能通过缩放容差泛化到标准全屏客户区
+        if abs(float(rec.get('right_margin_unit') or 0.0)) > 1e-3:
+            continue
         s = float(rec.get('scale') or 0)
         if s <= 0:
             continue

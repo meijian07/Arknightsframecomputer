@@ -146,7 +146,7 @@ def t_start_no_catchup():
     begin_counting() 用 mark_zero_start(None) 把这一段关掉：第一拍只对相位，
     delta = 0，之后条走一帧才 +1。
     """
-    mon = LiveMonitor(LAY, exe=NO_WIN, rate=60.0)
+    mon = LiveMonitor(LAY, exe=NO_WIN, rate=60.0, engine='pixel')
     mon.begin_counting()
     c = mon.counter
     run = PauseReading(ratio=0.30, running=True)

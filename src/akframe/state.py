@@ -695,7 +695,7 @@ class Counter:
             mode=mode, delta=delta, elapsed=self.elapsed, elapsed_f=self.elapsed_f,
             warn=warn,
             phase=(self.timing.phase() if self.timing else 0.0),
-            err=self.last_k, pause_drawn=pause.drawn, pause_solid=pause.solid,
+            err=getattr(self, 'last_err', 0), pause_drawn=pause.drawn, pause_solid=pause.solid,
             negative=neg, sign_run=sign_run, sign_thr=sign_thr,
             bar_fill_count=self.bar_fill_count,
             bar_fill_frames=self.bar_fill_frames)

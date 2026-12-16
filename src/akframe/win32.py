@@ -579,6 +579,7 @@ class _Surface:
         self.bmp = _gdi32.CreateDIBSection(self.dc, ctypes.byref(bi), DIB_RGB_COLORS,
                                            ctypes.byref(bits), None, 0)
         if not self.bmp:
+            _gdi32.DeleteDC(self.dc)
             raise OSError('CreateDIBSection 失败')
         self._old = _gdi32.SelectObject(self.dc, self.bmp)
         self._buf = (ctypes.c_ubyte * (w * h * 4)).from_address(bits.value)
@@ -625,6 +626,23 @@ class ScreenGrabber:
         if not _gdi32.BitBlt(s.dc, 0, 0, w, h, self._screen, x, y, SRCCOPY):
             raise OSError('BitBlt 失败：%dx%d @(%d,%d)' % (w, h, x, y))
         return s.arr.copy()
+
+    def grab_rois(self, x: int, y: int, w: int, h: int, rel_rects, *,
+                  bgra: bool = False) -> list:
+        """一次 BitBlt 后直接从 DIB 视图切出多个相对 ROI，避免拷贝整块外接矩形。
+
+        rel_rects: 列表，每项为 (rx, ry, rw, rh)，相对于 (x, y) 的偏移。
+        bgra=False 时直接转灰度返回；bgra=True 时返回各 ROI 的 BGRA 独立拷贝。
+        """
+        s = self._surface(w, h)
+        if not _gdi32.BitBlt(s.dc, 0, 0, w, h, self._screen, x, y, SRCCOPY):
+            raise OSError('BitBlt 失败：%dx%d @(%d,%d)' % (w, h, x, y))
+        out = []
+        arr = s.arr
+        for rx, ry, rw, rh in rel_rects:
+            patch = arr[ry:ry + rh, rx:rx + rw]
+            out.append(patch.copy() if bgra else to_gray(patch))
+        return out
 
     def close(self) -> None:
         surfaces = getattr(self, '_surfaces', {})

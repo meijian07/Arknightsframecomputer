@@ -25,7 +25,23 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt pyinstaller
+          python -m pip install -r requirements.txt pytest pyinstaller
+
+      - name: Verify tag matches __version__
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = python -c "import sys; sys.path.insert(0, 'src'); import akframe; print(akframe.__version__)"
+          $expected = "v$ver"
+          if ($tag -ne $expected) {
+            Write-Error "Tag '$tag' does not match akframe.__version__ ('$ver', expected '$expected')"
+            exit 1
+          }
+
+      - name: Run regression tests
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python -m pytest -v
 
       - name: Build executable
         run: python -m PyInstaller --noconfirm --clean akframe.spec

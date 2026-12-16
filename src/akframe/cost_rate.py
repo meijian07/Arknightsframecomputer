@@ -202,7 +202,7 @@ class RateEstimate:
 
 
 def infer_rate(cycles, bar_w: int, bar_width_frac: float, visible_w: int = None,
-               candidates=CANDIDATE_RATES) -> RateEstimate:
+               candidates=CANDIDATE_RATES, *, cycle_negs=None) -> RateEstimate:
     """从周期台阶反推速率档位。
 
     两步：
@@ -211,6 +211,9 @@ def infer_rate(cycles, bar_w: int, bar_width_frac: float, visible_w: int = None,
       2. 再把 raw 落到最近的已知档位上。档位之间至少差 6，raw 的偏差只有 ±2，
          落档是稳的。不落档不行：观测误差 ±2 种会让 raw 落在 61 / 122 这种值上
          （真值 60 / 120），差 1~2 帧会随着每个费用周期累积成漂移。
+
+    若传入 cycle_negs（与 cycles 等长的 bool 序列，标记纯负费周期），纯负费周期按
+    有效周期 2 * c 的模型种类数匹配基础速率 c，避免负费把 30/60/120 误锁成 60/120/unknown。
     """
     est = RateEstimate()
     if not cycles:
@@ -225,11 +228,39 @@ def infer_rate(cycles, bar_w: int, bar_width_frac: float, visible_w: int = None,
     def expected(c):
         return len(model_levels(bar_w, bar_width_frac, c, visible_w))
 
+    negs = list(cycle_negs) if cycle_negs is not None else [False] * len(cycles)
+    has_pos = any(not n for n in negs)
+    has_neg = any(negs)
+
+    if has_pos and has_neg:
+        pos_counts = sorted(len(c) for c, n in zip(cycles, negs) if not n)
+        neg_counts = sorted(len(c) for c, n in zip(cycles, negs) if n)
+        obs_pos = float(pos_counts[len(pos_counts) // 2])
+        obs_neg = float(neg_counts[len(neg_counts) // 2])
+        w_pos = float(len(pos_counts))
+        w_neg = float(len(neg_counts))
+        w_tot = w_pos + w_neg
+
+        def gap_for(c):
+            return (w_pos * abs(expected(c) - obs_pos) +
+                    w_neg * abs(expected(2.0 * c) - obs_neg)) / w_tot
+
+        def expected_for(c):
+            return expected(2.0 * c) if w_neg > w_pos else expected(c)
+    else:
+        mult = 2.0 if has_neg else 1.0
+
+        def gap_for(c):
+            return abs(expected(mult * c) - obs)
+
+        def expected_for(c):
+            return expected(mult * c)
+
     # 1) 连续反推
     best_raw, best_gap = None, None
     c = MIN_CANDIDATE
     while c <= MAX_CANDIDATE:
-        gap = abs(expected(c) - obs)
+        gap = gap_for(c)
         if best_gap is None or gap < best_gap:
             best_gap, best_raw = gap, c
         c += 1
@@ -237,8 +268,8 @@ def infer_rate(cycles, bar_w: int, bar_width_frac: float, visible_w: int = None,
 
     # 2) 落到档位：取离 raw 最近的档位（不是离 obs 最近的 —— 见函数注释）
     est.frames_per_cost = min(candidates, key=lambda c: (abs(c - est.raw), c))
-    est.expected = expected(est.frames_per_cost)
-    est.scores = sorted(((abs(expected(c) - obs), float(c)) for c in candidates))
+    est.expected = expected_for(est.frames_per_cost)
+    est.scores = sorted(((gap_for(c), float(c)) for c in candidates))
     best, second = est.scores[0][0], (est.scores[1][0] if len(est.scores) > 1 else None)
     # 容差怎么定的：种类数只会被两件事带偏 —— 漏采（少几种）和 ±1px 抖动（多几种）。
     # 实测一段逐帧推进的录像（每格停留 20+ 拍）偏差是 ±2 种；采样更稀、漏采更多时
@@ -273,38 +304,79 @@ class RateEstimator:
         self.max_cycles = max_cycles
         self._cycle = []          # 当前周期的台阶
         self._peak = -1
+        self._had_occ = False     # 当前周期是否出现过遮挡
+        self._had_pos = False     # 当前周期是否包含正费帧
+        self._had_neg = False     # 当前周期是否包含负费帧
         self._cycles = []         # 已完成的周期（最近 max_cycles 个）
+        self._cycle_negs = []     # 与 _cycles 对应：该周期是否为纯负费
         self.estimate = RateEstimate()
 
-    def feed(self, fill: int, state: str) -> RateEstimate:
+    def feed(self, fill: int, state: str, *, neg: bool = False,
+             occluded: bool = False) -> RateEstimate:
         """喂一帧。返回当前判定（会随周期增加而变准）。"""
+        if occluded or state == 'OCCLUDED':
+            if self._cycle:
+                self._had_occ = True
+            return self.estimate
         gap = self.gap
         if state == 'TRACK' and fill > 0:
             if fill > self._peak:
+                if not self._cycle:
+                    self._had_occ = False
+                    self._had_pos = False
+                    self._had_neg = False
+                if neg:
+                    self._had_neg = True
+                else:
+                    self._had_pos = True
                 self._cycle.append(fill)
                 self._peak = fill
             elif fill < self._peak - gap:
                 self._close()
                 self._cycle = [fill]
                 self._peak = fill
+                self._had_occ = False
+                self._had_pos = not neg
+                self._had_neg = bool(neg)
+            else:
+                if neg:
+                    self._had_neg = True
+                else:
+                    self._had_pos = True
         else:
             if self._cycle and self._peak > gap * 2:
                 self._close()
         return self.estimate
 
     def _close(self):
-        s_ = _denoise_stair(self._cycle)
-        if len(s_) >= self.min_levels:
-            self._cycles.append(s_)
-            if len(self._cycles) > self.max_cycles:
-                self._cycles.pop(0)
-            self.estimate = infer_rate(self._cycles, self.bar_w, self.bar_width_frac,
-                                       self.visible_w, self.candidates)
+        cycle = self._cycle
+        had_occ = self._had_occ
+        had_pos = self._had_pos
+        had_neg = self._had_neg
         self._cycle = []
         self._peak = -1
+        self._had_occ = False
+        self._had_pos = False
+        self._had_neg = False
+        if had_occ or (had_pos and had_neg):
+            return
+        s_ = _denoise_stair(cycle)
+        if len(s_) >= self.min_levels:
+            self._cycles.append(s_)
+            self._cycle_negs.append(bool(had_neg and not had_pos))
+            if len(self._cycles) > self.max_cycles:
+                self._cycles.pop(0)
+                self._cycle_negs.pop(0)
+            self.estimate = infer_rate(self._cycles, self.bar_w, self.bar_width_frac,
+                                       self.visible_w, self.candidates,
+                                       cycle_negs=self._cycle_negs)
 
     def reset(self):
         self._cycle = []
         self._peak = -1
+        self._had_occ = False
+        self._had_pos = False
+        self._had_neg = False
         self._cycles = []
+        self._cycle_negs = []
         self.estimate = RateEstimate()

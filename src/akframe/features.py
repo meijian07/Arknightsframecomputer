@@ -118,6 +118,9 @@ class BarReading:
     masked: bool = False   # 是不是按「整体压暗」那一遍扫出来的
     gray_ok: bool = True   # 彩色输入时的灰度校验有没有通过
     dim: bool = False      # 是不是靠「亮度自适应」那一遍读出来的（HDR / 压暗画面）
+    confidence: float = 1.0  # 0.0..1.0，本拍观测置信度（供校准器权重判断）
+    occluded: bool = False   # 前沿或大片条槽是否被光标等异物遮挡
+    occluded_cols: int = 0   # 无法通过未遮挡行还原的强遮挡列数
 
 
 @dataclass
@@ -207,8 +210,9 @@ def _left_white_run(row: np.ndarray, gap: int = 2) -> int:
         # 灰色满费底是 146，故意卡在 150 起，不把灰底算成白条。
         ok = ((row >= WHITE_MIN)
               | ((row >= MASKED_WHITE_MIN) & (row <= MASKED_WHITE_MAX)))
-    elif hi >= 80.0:
-        # HDR / PQ 采集的白只有 ~122，按这一行自己的白电平取 96.5%。
+    elif 80.0 <= hi < 138.0:
+        # HDR / PQ 采集的白只有 ~122（远低于 SDR 满费灰底 146），按这一行自己的白电平取 96.5%。
+        # 落在 [138, 150) 区间的是 SDR 146 灰底，既非 HDR 白条也非压暗白 154，必须返回 0。
         ok = row >= hi * 0.965
     else:
         return 0
@@ -466,15 +470,19 @@ def read_bar(roi: np.ndarray, layout: Layout) -> BarReading:
     """
     r0, r1 = layout.bar_band
     band = roi[r0:r1 + 1, :]
-    if band.ndim == 3:
-        gray_ok = _band_is_grayscale(band)
-        row = np.median(band.mean(axis=2), axis=0).astype(np.int16)
-    else:
-        gray_ok = True
-        row = np.median(band, axis=0).astype(np.int16)
+    from .vision.bar import clean_bar_band, edge_is_occluded
+    cleaned = clean_bar_band(band)
+    gray_ok = cleaned.gray_ok
+    row = cleaned.row
+    occ_mask = cleaned.occluded_mask
+
+    # 强遮挡列（如彩色/整列异物光标）置 0 后再扫填充，避免暗轨道上的光标尖端拉高 fill
+    row_scan = row.copy() if cleaned.occluded_cols > 0 else row
+    if cleaned.occluded_cols > 0:
+        row_scan[occ_mask] = 0
 
     if gray_ok:
-        fill, masked = _scan_fill(row)
+        fill, masked = _scan_fill(row_scan)
     else:
         fill, masked = 0, False
 
@@ -484,13 +492,13 @@ def read_bar(roi: np.ndarray, layout: Layout) -> BarReading:
 
     min_count = max(8, int(round(BAR_MIN_FRAC * row.size)))
     cover_min = max(8, int(round(MAX_COVER_MIN_FRAC * row.size)))
-    left_fill = _left_white_run(row)
+    left_fill = _left_white_run(row_scan)
     dim = False
     if gray_ok and _dim_anchor(row) is not None:
         # 整幅画面被压暗（HDR / PQ 采集）时 146 / 88 这些绝对阈值没有意义：
         # 实测 HDR 下满费灰底是 94，正好落进「满费退出过渡 88±10」区间，
         # 真正的满费会被读成过渡态。先清零，交给下面的还原通道重读。
-        grey146 = grey88 = 0
+        grey146 = grey88 = grey146_core = 0
     if fill <= EMPTY_MAX_FILL and grey146 < min_count and grey88 < min_count \
             and not masked:
         # 主路径一点东西都没读到：可能整幅画面被压暗（HDR / PQ 采集）。
@@ -508,13 +516,16 @@ def read_bar(roi: np.ndarray, layout: Layout) -> BarReading:
             f2 = f2 if (f2 >= row.size or _row_is_step(bright, f2)) else 0
             fixed = restore_pq_row(row)
             if fixed is None:
-                g146 = g88 = 0
+                g146 = g88 = g146_core = 0
             else:
                 g146 = int((np.abs(fixed - GREY_MAX) <= GREY_TOL).sum())
                 g88 = int((np.abs(fixed - GREY_FADE) <= GREY_TOL).sum())
+                # PQ 曲线经 8-bit 量化后还原到 sRGB，单步量化误差约 3~4 级（实测 94 -> 150），
+                # 且 PQ 还原后白条已拉回 ~254，不存在 SDR 154 暗态白条混淆问题，因此直接沿用 g146。
+                g146_core = g146
             if f2 > EMPTY_MAX_FILL or g146 >= min_count or g88 >= min_count:
                 fill, masked = f2, m2
-                grey146, grey88 = g146, g88
+                grey146, grey88, grey146_core = g146, g88, g146_core
                 dim = True
     # 灰底判定必须放在前面，而且要压过白像素读数：
     # 满费时条槽会被整条换成灰底，同时**在条槽里画出白色的费用数字（99）**——
@@ -530,21 +541,36 @@ def read_bar(roi: np.ndarray, layout: Layout) -> BarReading:
     # 整行都是白（压暗白 154）不是遮罩：left_fill 会铺满条槽，按 TRACK 读。
     # 用 core（146±3）而不是 broad（146±10）判灰底：压暗白条 154 只是
     # 「暗态正常条」，必须继续走像素通道，否则显示会冻结到遮罩结束。
+    occluded = False
+    confidence = cleaned.confidence
     if left_fill > EMPTY_MAX_FILL and grey146_core >= cover_min:
         state, fill = 'MAX_COVER', left_fill
+        confidence = min(confidence, 0.3)
     elif grey146_core >= min_count:
         state, fill = 'MAX', 0
     elif left_fill > EMPTY_MAX_FILL and grey88 >= cover_min:
         state, fill = 'MAX_COVER', left_fill
+        confidence = min(confidence, 0.3)
     elif grey88 >= min_count:
         state, fill = 'MAX_FADE', 0
     elif fill <= EMPTY_MAX_FILL:
         state = 'EMPTY'
     else:
         state = 'TRACK'
+
+    # 仅在非满费常规态检查光标/异物强遮挡：若强遮挡压在推进前沿或覆盖大片条槽，
+    # 明确标为 OCCLUDED，通知上层挂钟主驱动忽略本拍像素观测。
+    if state in ('TRACK', 'EMPTY') and cleaned.occluded_cols > 0:
+        if edge_is_occluded(fill, occ_mask):
+            state = 'OCCLUDED'
+            occluded = True
+            confidence = min(confidence, 0.2)
+
     return BarReading(fill=fill, grey146=grey146, grey88=grey88, state=state,
                       row=row, grey146_core=grey146_core,
-                      masked=masked, gray_ok=gray_ok, dim=dim)
+                      masked=masked, gray_ok=gray_ok, dim=dim,
+                      confidence=confidence, occluded=occluded,
+                      occluded_cols=cleaned.occluded_cols)
 
 
 def _sign_white_level(band: np.ndarray):
@@ -875,24 +901,47 @@ def read_speed(roi: np.ndarray, layout: Layout, templates=()) -> SpeedReading:
     # 用 (值 - 中位数) / (峰值 - 中位数) 归一化后再比形状。
     med = float(np.median(roi))
     span = max(1.0, float(roi.max()) - med)
-    norm = np.clip((band.astype(np.float32) - med) / span, 0.0, 1.0)
+    norm_roi = np.clip((roi.astype(np.float32) - med) / span, 0.0, 1.0)
+    norm = norm_roi[r0:r1 + 1, c0:c1 + 1]
+    bh, bw = norm.shape
+    rh, rw = norm_roi.shape
 
+    # 先做零平移快路径（已对齐场景 0 额外开销）
+    digit_tpls = []
     best_m = None
     best_corr = -2.0
     for m_val, _name, arr in templates:
         if m_val < 0:
             # 形状模板（三个三角）：形状跟数字条带完全不同，别拿它比数字。
             continue
-        # 模板是在某个特定窗口尺寸下采集的，形状不一定和当前 ROI 一致。
-        # 按**面积平均**缩过去再比（不是最近邻）：UI 是等比缩放的，而最近邻缩小会
-        # 跳过细笔画（1X 实测 0.75 倍时 0.691 -> 面积平均 0.791）。
-        # 尺寸只跟「模板 + 当前 ROI」有关，算一次就缓存（120Hz 下每拍都缩会很浪费）。
-        tpl = _tpl_for_shape(arr, *norm.shape)
+        tpl = _tpl_for_shape(arr, bh, bw)
         if tpl is None:
             continue
+        digit_tpls.append((m_val, tpl))
         c = _ncc(norm, tpl)
         if c > best_corr:
             best_m, best_corr = m_val, c
+
+    # 若零平移全局最高分低于采纳门限 CORR_2X_MIN（0.60，常见于不同分辨率 / ui_scaler
+    # 带来的 ±10px 偏移），再对所有数字模板统一执行小范围 2D 平移兜底搜索。
+    if digit_tpls and best_corr < CORR_2X_MIN:
+        dy_max = max(4, min(10, rh // 14))
+        dx_max = max(6, min(14, rw // 12))
+        step = 2
+        for m_val, tpl in digit_tpls:
+            for dy in range(-dy_max, dy_max + 1, step):
+                y0 = r0 + dy
+                if y0 < 0 or y0 + bh > rh:
+                    continue
+                for dx in range(-dx_max, dx_max + 1, step):
+                    if dy == 0 and dx == 0:
+                        continue
+                    x0 = c0 + dx
+                    if x0 < 0 or x0 + bw > rw:
+                        continue
+                    sc = _ncc(norm_roi[y0:y0 + bh, x0:x0 + bw], tpl)
+                    if sc > best_corr:
+                        best_m, best_corr = m_val, sc
     corr = best_corr if best_m is not None else float('nan')
 
     if best_m is None or best_corr < CORR_2X_MIN:
