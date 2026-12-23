@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-23
+
 ### Added
 - 建立分层 Agent 项目日志体系：精简顶层 `AGENTS.md`，新增 `docs/decisions/ADR-0001-clock-first-architecture.md`、`docs/devlog/` 迭代日志与本 `CHANGELOG.md`。
 - 新增 `src/akframe/log.py` 统一滚动文件日志基础设施（落盘至 `out/afc.log`）。
@@ -12,12 +14,26 @@
 - 新增 `src/akframe/engine/`（`ClockFirstCounter`、`ClockIntegrator`、`BattleGate`、`BarCalibrator`）：挂钟主驱动 + 费用条 `fp24` 观测校准引擎，解决头几帧死区、低回费（25%/负费）漏帧与光标遮挡误差。
 - 新增 `tools/extract_golden.py` 与 `tools/eval_golden.py`：实机短录屏黄金 ROI 切片提取与新旧引擎同场评测工具。
 - 建立「真实像素回归测试体系」：随仓库纳入 5 段轻量级真实像素微片段（`tests/fixtures/real_clips/*.npz`，总计 1.74 MB），新增 `tests/test_real_golden.py`（CI 必跑 5 段微片段 + 本地自动跑全量 10 段固定档/自动档双模式回归）并补充 `RateEstimator` 纯负费/污染周期过滤及 `ClockFirstCounter` 状态迁移/校准开关专项单测。
+- 新增 Stage 3 前端主题与多轴管理模块：`src/akframe/ui_theme.py`（灰黑磨砂色板与 2× 超采样 `PillButton` / `SegmentedModeBar`）、`src/akframe/timeline_store.py`（`maps/` 轴文件库 CRUD、搜索、排序与多选批量删除）及 `src/akframe/timeline_editor.py`（分栏式实时语法高亮轴编辑器，支持 `+ 当前帧`、`按帧排序`、`A-/A+` 字号调节与拖拽导入），并补充 `tests/test_stage3_ui.py`。
+- 新增 **AFC PRTS Studio** 现代桌面 WebView 前端套件（`src/akframe/web/`）：基于本机 `aiohttp` + Win32 无边框圆角宿主（`AFCBorderlessMainHost`）+ Edge/Chrome `--app` 独立多窗体架构，提供支持标准/精简双态与四档自适应提词器的主面板，以及「`AFC · 轴库与编辑器`」「`AFC · 设置与校准`」两个独立原生二级窗口，并新增 `tests/test_studio_web.py`。
+- 新增游戏路径自动检索与启动联动模块（`src/akframe/launcher.py`）及设置页「启动与退出」第 4 页签：纯标准库实现（`--watch-game` 零重型依赖低占用驻留），支持四级自动检索明日方舟 PC 端与主流安卓模拟器（MuMu / 雷电 / BlueStacks / 夜神 / 逍遥）、手动添加 `.exe` 与默认启动目标、可选通过免管理员 `HKCU\Run\AFC_GameAutoStart`（及用户启动目录 `.vbs` 兜底）在启动游戏时自动弹出主面板并绑定窗口（保持手动点开始）、启动 AFC 时联动启动默认游戏以及随游戏进程关闭自动退出，并新增 `tests/test_launcher.py`。
+- 新增第四套主题 **`aurora`（极光幻境）**（深空靛蓝底 + 青绿/紫罗兰极光渐变高亮）及 PyInstaller 打包配置（`akframe.spec`、`build_app.ps1`、`server.py` `_resolve_static_dir`）。
 
 ### Changed
+- `run_monitor.py` 新增 `--ui studio|tk|browser|headless` 与 `--port` 启动选项（默认启用 `studio` 新界面，通过 `--ui tk` 完整保留原经典面板）。
 - 补全 `.gitignore`，覆盖 `tmp_*.py`、`videos/`、`*.mp4`、`*.log`、`.pytest_cache/` 等本地产物。
 - `LiveMonitor` 默认启用 `ClockFirstCounter`（可通过 `engine='pixel'` 切回旧引擎），改用 `ScreenGrabber.grab_rois` 减少约 87% 内存拷贝，并加 `RLock` 保障线程安全。
+- 完成 Stage 3 主面板与提词滚轴重构：`src/akframe/ui.py` 支持「缩略态 `compact` / 正常态 `normal` / 展开态 `expanded`」三态平滑切换；`src/akframe/win32.py` 与 `src/akframe/settings.py` 增加 Win11 沉浸暗色磨砂、1ms 多媒体时钟精度及 `ui` 偏好持久化；`src/akframe/scale.py` 与 `src/akframe/scale_render.py` 升级为暗色磨砂卡片、`-%df` 倒计时徽章、`现在` 胶囊、上下渐隐与可调字号梯级渲染，配合指数平滑帧差插值提升滚轴流畅度。
 
 ### Fixed
+- 修复 `Studio` 默认桌面模式在 Edge 进程复用/置顶遮挡下「打不开来」的问题：`desktop.py` 改用 `_ever_found_hwnd` 精准判定关窗避免秒退、强制设置二级窗口宽高与左偏位置并同步置顶/抬至主窗之前；`server.py` 增加活跃 WebSocket 禁退出与 8 秒无原生窗自动拉起默认浏览器兜底；`run_monitor.py` 在缺少 Web 依赖时自动回退 `--ui tk`。
+- 完成 PRTS Studio 体验打磨与 bug 清零（2026-12-20 ~ 2026-12-21）：编辑器 `+ 备注` 换行插入与 `备注` 泳道实时展示、右侧预览勾选支持部分帧批量平移与 Shift 连续多选；主面板右上角 5 符号按钮（对角、齿轮、横线、方框、叉）与底部折叠/展开四档提词器、打点直接入库 `maps/`、120Hz 宿主线程平滑拖拽及位置/状态持久化；补充跨窗 `timelines_updated` 广播、编辑器撤销/重做与未保存 `*` 保护、轴图同帧节点垂直微错位与悬停 Tooltip、全局 Toast 反馈、倒计时音 `试听`、无绑定窗口回费切档修复，以及静态资源 `Cache-Control: no-store` 防缓存。
+- 修复 `src/akframe/launcher.py` 中 `.lnk` UTF-16LE 路径正则误用 `str` 模式导致的 `TypeError`，并改为轻量 JSON 读取配置确保 `--watch-game` 零 `numpy`/`PIL`/`aiohttp`/`win32` 导入；将未签名打包态报错 `[WinError 5]` 的 `schtasks.exe` 迁移为免管理员 `HKCU\Run` + Startup `.vbs` 兜底并修复 `launch_game_on_start` 路径发现兜底。
+- 完成 2026-12-22 ~ 12-23 前端与校准修复：屏蔽 Edge 首次运行登录弹窗（`desktop.py`）并加固 `WS_EX_TOPMOST` 置顶守护；统一主题色并修复 `.btn-xs` 高度层叠与精简模式展开键隐藏规则；重构 `BoxPickModal` 8× 放大镜框选（HiDPI 对齐、4px 拖动手势阈值、三路 ROI 同显、微调控件迁入弹窗并支持 `target=bar|pause|speed`）；将计轴器展开/收起键 `#btn-toggle-prompter` 移至计轴器底部并对称翻转图标。
+- 修复满费单帧步进严重漏帧与少 1 帧滞后问题（基于 `22.37.09.01.mp4` 与 `00.11.26.04.mp4`）：
+  1. `features.py` `read_speed()` 新增偏移缓存快路径（`_SPEED_SHIFT_CACHE` + `_SPEED_FAST_ACCEPT=0.72`）、奇偶对齐 2× 降采样向量化 2D 搜索 `_search_speed_2d()` 及局部 `33×111` 切片归一化 `_norm_patch()`，将 `2560×1483` 下零平移失配耗时由 `21.8ms` 降至稳态 **`0.307~0.341ms`** / 冷搜 `2.359ms`（提速 ~65×）；
+  2. `live.py` 在满费态（`MAX`/`MAX_FADE`）跳过无效 `snap_bar_left`（`EMPTY` 态放宽重试间隔至 `SNAP_EVERY * 4`）；
+  3. `engine/counter.py` 新增 `MAX_SHORT_STEP_MIN_F = 0.55` 满费非子弹时间单帧短步落定（过滤极短空按与 `0.2X` 子弹时间），并经 15 段黄金切片遮蔽费用条全量验证（14 段正常战斗片 1X/2X/子弹时间/单步均无系统偏快，误差控制在 `±1` 帧左右）。
 - 修复 `features._left_white_run` 将均匀 146 灰误判为左端白条导致 `check_demo.py` 3 项满费失败的问题。
 - 修复 `features.read_bar` 在 HDR PQ 暗态还原分支漏更新 `grey146_core` 导致满费失效的问题。
 - 修复 `geometry.measured_for` 将带裁边右边距的 `2558×1494` 误套用到标准 `2560×1600` 的问题。

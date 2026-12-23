@@ -158,7 +158,9 @@ def add_taskbar_button(widget_root) -> bool:
 # 用户 2026-10-17：「把所有面板的直角换成经典的圆角」。
 # 走 DWM 的 DWMWA_WINDOW_CORNER_PREFERENCE（Win11 / build 22000+），不走
 # SetWindowRgn —— 理由见 set_round_corners 的说明。
+DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 DWMWA_WINDOW_CORNER_PREFERENCE = 33
+DWMWA_BORDER_COLOR = 34
 DWMWCP_DEFAULT = 0        # 跟着系统「圆角 / 直角」那项设置
 DWMWCP_DONOTROUND = 1
 DWMWCP_ROUND = 2          # 大圆角（资源管理器 / 设置那一档，默认用它）
@@ -170,6 +172,10 @@ _dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
 _dwmapi.DwmGetWindowAttribute.argtypes = [wt.HWND, wt.DWORD, ctypes.c_void_p,
                                           wt.DWORD]
 _dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+try:
+    _winmm = ctypes.WinDLL('winmm', use_last_error=True)
+except OSError:
+    _winmm = None
 
 
 def get_round_corners(widget_root):
@@ -247,6 +253,55 @@ def set_round_corners_on_map(widget_root, pref: int = DWMWCP_ROUND):
         widget_root.bind('<Map>', _on_map, add='+')
     except Exception:                      # noqa: BLE001  窗口已经没了
         pass
+
+
+def set_frosted_glass(widget_root, *, border_color: str = '#3d424d',
+                      dark_mode: bool = True) -> bool:
+    """开启 Win11 DWM 暗色磨砂外框（暗色沉浸属性 + 1px 灰银冷光描边）。"""
+    try:
+        hwnd = toplevel_hwnd(widget_root)
+        if not hwnd:
+            return False
+        ok = False
+        dark = ctypes.c_int(1 if dark_mode else 0)
+        hr_d = _dwmapi.DwmSetWindowAttribute(
+            ctypes.c_void_p(hwnd), DWMWA_USE_IMMERSIVE_DARK_MODE,
+            ctypes.byref(dark), ctypes.sizeof(dark),
+        )
+        ok = ok or (hr_d == 0)
+        if border_color and isinstance(border_color, str) and border_color.startswith('#') and len(border_color) == 7:
+            r = int(border_color[1:3], 16)
+            g = int(border_color[3:5], 16)
+            b = int(border_color[5:7], 16)
+            colorref = ctypes.c_uint32((b << 16) | (g << 8) | r)
+            hr_b = _dwmapi.DwmSetWindowAttribute(
+                ctypes.c_void_p(hwnd), DWMWA_BORDER_COLOR,
+                ctypes.byref(colorref), ctypes.sizeof(colorref),
+            )
+            ok = ok or (hr_b == 0)
+        return ok
+    except Exception:                      # noqa: BLE001
+        return False
+
+
+def set_timer_resolution(ms: int = 1) -> bool:
+    """提升 Windows 多媒体定时器精度，让 Tk 刷新循环不再卡在 15.6ms 节拍。"""
+    if _winmm is None:
+        return False
+    try:
+        return _winmm.timeBeginPeriod(ctypes.c_uint(max(1, int(ms)))) == 0
+    except Exception:                      # noqa: BLE001
+        return False
+
+
+def clear_timer_resolution(ms: int = 1) -> bool:
+    """退出时释放由 set_timer_resolution 申请的系统定时器精度。"""
+    if _winmm is None:
+        return False
+    try:
+        return _winmm.timeEndPeriod(ctypes.c_uint(max(1, int(ms)))) == 0
+    except Exception:                      # noqa: BLE001
+        return False
 
 
 def set_erase_brush(widget_root, color: str) -> bool:

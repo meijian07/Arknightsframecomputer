@@ -39,27 +39,33 @@ ACTIVE_MARK_FRAMES = 3 # 即将执行的操作在提前 3 个逻辑帧内保持�
 class Theme:
     """刻度表的配色。要换风格只动这里，画的地方不用改。
 
-    这一套是照游戏内 HUD 抄的：**只有白和灰两档**，靠线的粗细和明暗分层，不引入第二种
-    强调色。「下一条」整行用灰色底色预告；距离执行还有 3 帧时切换成白色反色，
-    执行后恢复成普通 past。
+    阶段三升级为灰黑色磨砂层次：深炭灰凹槽底 + 柔白/冷灰分级字色 + 冰蓝高亮提示。
     """
 
-    bg: str = '#0b0b0e'
-    ruler_bg: str = '#0d0d0f'
-    stroke: str = '#2a2a2e'        # 刻度区四边那 1px 描边（2026-10-13，见 53 节）
-    rail: str = '#3a3a3e'          # 刻度条右边缘那条竖线（2026-10-11 起不画了，留着不删）
-    tick: str = '#4a4a4f'
-    tick_major: str = '#8f8f95'
-    num: str = '#9b9ba0'
-    accent: str = '#ffffff'        # 「现在」线 / 青柱 / 下一条
-    text: str = '#ffffff'
-    dim: str = '#b9b9c0'
-    faint: str = '#8f8f95'         # 已经过去的轴
-    mark_next: str = '#b9b9c0'
-    mark_future: str = '#b9b9c0'
-    mark_past: str = '#8f8f95'
-    next_fill: str = '#2a2a2d'     # 「下一条」那行的底色（还没走到时）
-    connector: str = '#6a6a70'     # 标签被推开时连回真实刻度的细线
+    bg: str = '#15171b'
+    ruler_bg: str = '#191c22'
+    stroke: str = '#343943'        # 刻度区四边 1px 玻璃描边
+    rail: str = '#2d323b'          # 刻度条右边缘细线
+    tick: str = '#3a404c'
+    tick_major: str = '#7b8494'
+    num: str = '#8e97a8'
+    accent: str = '#60a5fa'        # 「现在」线 / 冰蓝高亮
+    text: str = '#f2f4f8'
+    dim: str = '#9aa1ae'
+    faint: str = '#666e7d'         # 已经过去的轴
+    mark_next: str = '#f2f4f8'
+    mark_future: str = '#c3cad8'
+    mark_past: str = '#666e7d'
+    next_fill: str = '#252a34'     # 「下一条」圆角卡片底色
+    connector: str = '#586274'     # 标签被推开时连回真实刻度的细线
+    grid_major: str = '#1f232b'    # 每 30 帧主辅助线
+    card_stroke: str = '#3a414f'   # 卡片细描边
+    active_fill: str = '#60a5fa'   # 临近 3 帧触发反色底
+    active_fg: str = '#0f131a'     # 临近 3 帧深字
+    now_pill_bg: str = '#1c2433'   # 「现在」读数胶囊底
+    now_pill_fg: str = '#93c5fd'
+    badge_bg: str = '#22324a'      # 倒计时 -Nf 胶囊底
+    badge_fg: str = '#93c5fd'
 
 
 @dataclass
@@ -84,6 +90,24 @@ class ScaleGeom:
     #   一点呼吸空间，保证轴点挤在一起时也不会上下叠字。
     label_h: int = 36              # 轴标签的高度（「下一条」那条高亮行也用它）
     label_gap: float = 40.0        # 相邻标签的最小间距（防重叠用）
+    font_size: int = 18            # 基准操作字号（可随 A-/A+ 在 13..26 间调节）
+
+    def with_font_size(self, font_size: int) -> 'ScaleGeom':
+        """按新字号返回适配后的刻度区几何（同步缩放刻度栏宽度、行高与间距）。"""
+        fs = max(13, min(26, int(round(font_size))))
+        lh = max(28, int(round(fs * 1.72)))
+        return ScaleGeom(
+            width=self.width,
+            height=self.height,
+            ruler_w=max(68, int(round(fs * 3.8 + 14))),
+            pad_right=self.pad_right,
+            now_pad_right=self.now_pad_right,
+            pointer_ratio=self.pointer_ratio,
+            px_per_frame=self.px_per_frame,
+            label_h=lh,
+            label_gap=max(32.0, float(lh) + 5.0),
+            font_size=fs,
+        )
 
     @property
     def pointer_y(self) -> float:

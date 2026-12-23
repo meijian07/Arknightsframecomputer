@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "akframe"
-version = "1.1.2"
+version = "2.0.0"
 description = "AFC (Arknights Frame Counter) - 明日方舟全局逻辑帧计数器与打轴器"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -12,6 +12,7 @@ license = { text = "MIT" }
 dependencies = [
     "numpy>=1.24",
     "pillow>=9.5",
+    "aiohttp>=3.9",
 ]
 
 [project.optional-dependencies]

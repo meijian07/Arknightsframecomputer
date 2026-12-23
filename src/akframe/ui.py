@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import sys
 import threading
@@ -63,16 +64,26 @@ from .geometry import (BAR_BAND_BOTTOM, BAR_BAND_TOP, PAUSE_SHAPE_BAND, Rect,
 from .live import LiveMonitor
 from .paths import app_dir
 from .settings import (COST_RATE_PRESETS, DEFAULT_FRAMES_PER_COST,
-                       clamp_frames_per_cost, parse_negative, save_cost_rate)
+                       clamp_frames_per_cost, load_ui_prefs, parse_negative,
+                       save_cost_rate, save_ui_prefs)
 from .scale import ScaleGeom, Theme, build as build_scale
 from .scale_render import render as render_scale
 from .state import LOGICAL_FPS
 from .timeline import Teleprompter, parse_lines
+from .timeline_editor import TimelineEditorDialog
+from .timeline_store import TimelineStore
+from .ui_theme import (
+    ACCENT, ACCENT_SOFT, CARD, CARD_BORDER, CARD_HI, ERR, FAINT, FONT_MONO,
+    FONT_NUM, FONT_UI, GLASS_BORDER, OK, PRIMARY, RING, ROI_COLORS, RULE,
+    RULE_DIM, SUNKEN, UI_BG, UI_DIM, UI_FG, WARN, WINDOW_ALPHA,
+    PillButton, SegmentedModeBar,
+)
 from .win32 import (ScreenGrabber, add_taskbar_button, arknights_ui_scaler,
-                    client_rect, is_above, is_topmost, is_window, minimize_window,
-                    raise_window, set_click_through, set_topmost,
-                    set_erase_brush, set_round_corners,
-                    set_round_corners_on_map, to_gray, top_level,
+                    clear_timer_resolution, client_rect, is_above, is_topmost,
+                    is_window, minimize_window, raise_window,
+                    set_click_through, set_erase_brush, set_frosted_glass,
+                    set_round_corners, set_round_corners_on_map,
+                    set_timer_resolution, set_topmost, to_gray, top_level,
                     virtual_screen_bounds, work_area)
 
 # 「把 md 文件拖进【导入 / 编辑轴】窗口」这一条要 tkinterdnd2（**可选**依赖）：
@@ -129,49 +140,29 @@ WINDOW_STAGES = {'align': '自动对齐费用条', 'measure': '量费用条槽',
 PIN_KEEP_S = 0.7
 PIN_KEEP_S = 0.7
 
-# ---- 配色：照着游戏内的 HUD 抄 ----
-# 实测那张 HUD 截图（费用「◆C 56」）：面板是深炭灰、字和线一律纯白、没有第二个强调色，
-# 标志是**大数字下面压着一条 6px 粗的纯白线**。所以这里的主色只有白，靠线的粗细分层；
-# 只有要命的状态才带颜色。选中态统一用「白底深字」反色（和游戏里 flash 的处理一致）。
-UI_BG = '#151517'        # 窗口底
-UI_FG = '#ffffff'        # 正文一律纯白
-UI_DIM = '#9b9ba0'       # 次要信息
-# 帮助行这类次要文字的**最暗一档**。2026-10-13 从 #616167 抬到 #7a7a83：旧值在
-# UI_BG 上只有 2.96:1（AA 正文要 4.5），而它其实一直用在真文字上（轴窗提示行、
-# 取景器「一次 1 个像素」），不是纯装饰。现在 ≈3.9:1。
-FAINT = '#7a7a83'
-CARD = '#1d1d1f'         # 一块一块的面板（游戏里那层深炭灰色块）
-CARD_HI = '#2a2a2d'      # 按钮 / 悬停
-SUNKEN = '#0f0f11'       # 预览画布、输入框：比底更深，像游戏里的凹槽
-RULE = '#ffffff'         # 白色分隔线 / 大数字下面那条粗线
-RULE_DIM = '#3a3a3e'     # 1px 的淡分隔
-WARN = '#e6a33c'
-ERR = '#e0574c'          # 采样线程停了这类「必须去看一眼」的状态
-# ROI 三色是**功能色**（叠在游戏画面上时靠颜色认是哪一路），不能跟着单色化走，
-# 只是把亮度压到和 HUD 一个档；「正在校准的那一路」仍用纯白标出来。
-ROI_COLORS = {'bar': '#5aa7ff', 'pause': '#b9b9c0', 'speed': '#e6a33c'}
-# 字体：数字用 Bahnschrift（窄体，刻度表上也是它，和游戏 HUD 的观感接近），
-# 界面文字用微软雅黑；轴文本编辑器用等宽，方便对齐帧号。
-FONT_UI = 'Microsoft YaHei UI'
-FONT_NUM = 'Bahnschrift SemiBold'
-FONT_MONO = 'Consolas'
+# 配色与字体常量统一由 akframe.ui_theme 提供，这里保留模块级导出以兼容旧脚本。
 # 校准目标 / ROI 框 / 预览按这个顺序走。
 ROI_ORDER = ('bar', 'pause', 'speed')
 
 # 三个 ROI 的中文名（手动校准窗口里当按钮用）。
 ROI_LABELS = {'bar': '费用条', 'pause': '暂停键', 'speed': '倍速键'}
 
-# ---- 按钮分档 / 二级窗口外壳（2026-10-13，设计图 out/design/p53_ui_dialogs.png）----
-# 用户看完设计图回「都改成这一版吧」。交互一律冷色（蓝），暖色只留给状态。
-ACCENT = '#4da3ff'       # 交互色：header 那条 3px 状态色条 / 强调字
-PRIMARY = '#e6e6ea'      # 主操作键的底（白底深字，照游戏里「确认」的做法）
-RING = '#3a3a42'         # 次级键那 1px 描边
-
-# 轴窗右上角那个 ? 展开的完整说明（平时只留一行提示，不占地方）。
-AXIS_HELP = ('一行一条，帧号开头 —— 例：「30 技能 桃金娘」。\n'
-             '装了 tkinterdnd2 就能直接把 md 拖进下面的框（pip install '
-             'tkinterdnd2）；没装就点「选择 md 文件…」，其余功能一模一样。\n'
-             '点「应用到提词器」才生效；轴文件格式见 maps/example.md。')
+def _btn_kw(style: str) -> dict:
+    """二级窗口兼容按钮五档配色（主面板交互优先用 PillButton）。"""
+    if style == 'primary':
+        return dict(bg=PRIMARY, fg='#14161a', activebackground=RULE,
+                    activeforeground='#14161a', hover='#ffffff')
+    if style == 'outline':
+        return dict(bg='#272b33', fg=UI_FG, activebackground=CARD_HI, activeforeground=UI_FG,
+                    hover=CARD_HI, highlightthickness=1, highlightbackground=RING)
+    if style == 'danger':
+        return dict(bg='#3b2024', fg=ERR, activebackground='#52292e', activeforeground=ERR,
+                    hover='#52292e', highlightthickness=1, highlightbackground=ERR)
+    if style == 'ghost':
+        return dict(bg=UI_BG, fg=UI_DIM, activebackground=CARD_HI, activeforeground=UI_FG,
+                    hover=CARD_HI)
+    return dict(bg=CARD_HI, fg=UI_FG, activebackground=RULE, activeforeground=UI_BG,
+                hover='#383d47')
 
 # 取景器的完整说明：平时只显示一行（PICKER_HINTS 里按当前目标给），点右上角 ? 才铺开。
 # 2026-10-13 从窗口顶部搬到这里 —— 原文里那些 ** 是 markdown 写法，tk.Label 不认，
@@ -304,31 +295,6 @@ def _fmt_time(seconds: float) -> str:
     return '%02d:%05.2f' % (m, s)
 
 
-def _btn_kw(style: str) -> dict:
-    """按钮五档的配色。面板和二级窗口共用一套，免得改风格改不干净。
-
-    normal  —— 填 CARD_HI 的方块（面板里绝大多数按钮还是它）
-    primary —— 主操作：白底深字
-    outline —— 次级操作：底色同背景，只描 1px
-    danger  —— 破坏性操作（恢复默认这类）：红字 + 红描边
-    ghost   —— 第三级：纯文字，连边都没有
-    """
-    if style == 'primary':
-        return dict(bg=PRIMARY, fg=UI_BG, activebackground=RULE,
-                    activeforeground=UI_BG, hover='#f2f2f5')
-    if style == 'outline':
-        return dict(bg=UI_BG, fg=UI_FG, activebackground=CARD_HI, activeforeground=UI_FG,
-                    hover=CARD_HI, highlightthickness=1, highlightbackground=RING)
-    if style == 'danger':
-        return dict(bg=UI_BG, fg=ERR, activebackground=CARD_HI, activeforeground=ERR,
-                    hover=CARD_HI, highlightthickness=1, highlightbackground=ERR)
-    if style == 'ghost':
-        return dict(bg=UI_BG, fg=UI_DIM, activebackground=CARD_HI, activeforeground=UI_FG,
-                    hover=CARD_HI)
-    return dict(bg=CARD_HI, fg=UI_FG, activebackground=RULE, activeforeground=UI_BG,
-                hover='#34343a')
-
-
 _FONTS = {}
 
 
@@ -393,23 +359,19 @@ def _place_dialog(top, root, dx=30, dy=70):
 
 
 def _dialog_header(top, title, on_close, on_hint=None, hint_text='? 完整说明'):
-    """二级窗口统一 header：左边 3px 状态色条 + 标题，右边 ? / ×。返回这一行。
-
-    四个二级窗口以前是三套做法（只有系统标题栏 / 系统 + 自己画的「◆ 标题」两套 /
-    裸 Listbox），用户要的是统一成面板那套。系统标题栏走 overrideredirect 去掉，
-    于是「拖窗口」由 _drag_window 接在 header 上。
-
-    圆角也在这里统一设（四个二级窗口都经过这个函数，见 win32.set_round_corners）；
-    叫「二级窗口」的四个窗口分别是：框选 ROI / 手动校准 / 读取窗口 / 导入编辑轴。
-    建窗这一拍窗口还没映射，设了也会被系统丢掉 —— 真正生效的是那个 <Map> 钩子。
-    """
+    """二级窗口统一 header：灰黑磨砂玻璃外壳 + 3px 状态色条 + 标题，右边 ? / ×。"""
     set_round_corners(top)
     set_round_corners_on_map(top)
+    set_frosted_glass(top, border_color=GLASS_BORDER)
+    try:
+        top.attributes('-alpha', WINDOW_ALPHA)
+    except tk.TclError:
+        pass
     head = tk.Frame(top, bg=CARD)
     head.pack(fill='x')
     bar = tk.Frame(head, width=3, bg=ACCENT)
     bar.pack(side='left', fill='y')
-    lab = tk.Label(head, text=title, bg=CARD, fg=UI_FG, font=(FONT_UI, 10), anchor='w')
+    lab = tk.Label(head, text=title, bg=CARD, fg=UI_FG, font=(FONT_UI, 10, 'bold'), anchor='w')
     lab.pack(side='left', padx=(12, 0), pady=(7, 6))
 
     def mk(text, cmd, px):
@@ -417,7 +379,7 @@ def _dialog_header(top, title, on_close, on_hint=None, hint_text='? 完整说明
                       activebackground=CARD_HI, activeforeground=UI_FG, relief='flat',
                       bd=0, highlightthickness=0, cursor='hand2',
                       font=(FONT_UI, 10), padx=px, pady=1)
-        b.bind('<Enter>', lambda _e: b.configure(bg='#34343a', fg=UI_FG))
+        b.bind('<Enter>', lambda _e: b.configure(bg=CARD_HI, fg=UI_FG))
         b.bind('<Leave>', lambda _e: b.configure(bg=CARD, fg=UI_DIM))
         return b
 
@@ -1245,14 +1207,29 @@ class MonitorApp:
         # 离面板右缘只剩 42px 的那条「副产物」。改成 COLLAPSED_W - 20（两侧 padx 10）
         # 之后刻度区正好铺满 —— 不能再跟着 _refit 算出来的 w 走，那会自激
         # （w -> 画布 -> reqw -> w，实测顶到 609，见 _refit）。
-        self.scale_geom = ScaleGeom(width=self._panel_w - 20, height=SCALE_HEIGHT,
-                                    ruler_w=84,
-                                    px_per_frame=SCALE_HEIGHT / SCALE_SPAN_FRAMES)
+        # ---- 灰黑磨砂设置 + 定时精度 + 轴文件库 ----
+        set_timer_resolution(1)
+        prefs = load_ui_prefs(self.settings_path)
+        self._scale_font_size = int(prefs['scale_font_size'])
+        self._editor_font_size = int(prefs['editor_font_size'])
+        self._window_alpha = float(prefs['window_alpha'])
+        self.timeline_store = TimelineStore(self._maps_dir())
+        self._smooth_frame_f: float | None = None
+        self._smooth_last_t: float = 0.0
+        self._smooth_target_f: float | None = None
+        self._smooth_running: bool = False
+        self._smooth_rate_fps: float = 0.0
+
+        self.scale_geom = ScaleGeom(
+            width=self._panel_w - 22, height=SCALE_HEIGHT,
+            px_per_frame=SCALE_HEIGHT / SCALE_SPAN_FRAMES,
+        ).with_font_size(self._scale_font_size)
         self.scale_theme = Theme()
-        self._prom_state = None     # (当前帧, 全部轴, 已触发几条)，换缩放时重画要用
-        self._axis_win = None       # 「导入 / 编辑轴」那个独立窗口（用到才建）
-        self.txt_axis = None        # 那个窗口里的 Text；窗口没开就是 None
-        self._axis_text = AXIS_HINT  # 轴文本缓冲区：窗口关着时以它为准
+        self._prom_state = None
+        self._axis_win = None
+        self._axis_dlg = None
+        self.txt_axis = None
+        self._axis_text = AXIS_HINT
         # 刻度表本体是**一张 PIL 图**（akframe.scale_render），下面这两个是它贴到
         # Canvas 上的那一个图元和那一份 PhotoImage —— 必须留引用，否则会被回收成空白。
         self._scale_item = None
@@ -1282,23 +1259,20 @@ class MonitorApp:
                 self.root.iconbitmap(default=icon)
         except Exception:
             pass
-        self.root.configure(bg=UI_BG)
-        # 去掉系统标题栏（2026-10-16 用户：「面板上方的『明日方舟 全局帧数计数器』那行
-        # 白色的能不能删掉」）。窗内那一条 ▼ / − / × 本来就替代了它的三个键；拖动接在
-        # 整条 head 上，见 _drag_start。副作用两条，都补过了：
-        #   * 无边框窗口 Tk 不进任务栏 -> win32.add_taskbar_button 补一位（见 _place）；
-        #   * Tk 的 iconify() 对无边框窗口直接拒绝（"override-redirect flag is set"）
-        #     -> 「−」改走 win32.minimize_window，见 _minimize。
+        self.root.configure(bg=UI_BG, highlightthickness=1, highlightbackground=GLASS_BORDER)
         self.root.overrideredirect(True)
         self.root.attributes('-topmost', True)
-        # 圆角（用户 2026-10-17：「把所有面板的直角换成经典的圆角」）。
-        # 走 Win11 的 DWM 圆角，不是 SetWindowRgn；按钮 / 窗口尺寸一律没动，
-        # 被切掉的只是四个角上的方角像素。见 win32.set_round_corners。
-        # 这一拍窗口还没映射（设了会被系统丢掉），真正生效的是 _on_map 那个钩子。
+        try:
+            self.root.attributes('-alpha', self._window_alpha)
+        except tk.TclError:
+            pass
         set_round_corners(self.root)
         set_round_corners_on_map(self.root)
+        set_frosted_glass(self.root, border_color=GLASS_BORDER)
+        self.root.bind('<Map>', lambda ev: (ev.widget is self.root) and set_frosted_glass(self.root, border_color=GLASS_BORDER), add='+')
         sh = self.root.winfo_screenheight()
-        # 默认**收起**（小面板）。真正的尺寸等 _build_ui() 之后按内容需求算（见 _refit）。
+        # 三态面板模式：'compact'（缩略）/ 'normal'（正常）/ 'expanded'（展开）
+        self._view_mode = 'normal'
         self._more = False
         self._calib = False         # ROI 校准模式：进去才吃 Tab / 方向键 / S / R / K
         self._dragging = False      # 正在拖窗口（拖动期间 _tick_body 跳过重活）
@@ -1347,18 +1321,10 @@ class MonitorApp:
             self.apply_axis_text()
         elif timeline_path:
             self.load_timeline(timeline_path)
-        # 预量一次展开态，把两态尺寸都填进 _fit_cache（见 _refit）：不预量的话
-        # 用户**第一次**点展开仍然要现量 —— 那一次就还是中间绘制 + 闪。这里量的时候
-        # 窗口还没上屏（winfo_ismapped() 为假，_sync_pos 会直接返回），摆哪儿都不闪，
-        # 量完把布局还原成收起态。
-        if not self._more:
-            self._more = True
-            self._pack_more()
-            self._refit()
-            self._more = False
-            self.fr_more_top.pack_forget()
-            self.fr_more.pack_forget()
-            self._refit()
+        # 预量全部三态（缩略 / 正常 / 展开）并写入 _fit_cache，切态零闪烁
+        self.set_view_mode('compact')
+        self.set_view_mode('expanded')
+        self.set_view_mode('normal')
 
         # 焦点拿回主窗口（没有快捷键了，但输入框里留着光标会一直闪、也容易被误敲）
         # 窗口上屏后再核一次任务栏按钮 / 擦除刷子：这两样都是「系统给的」，Tk 映射窗口
@@ -1395,31 +1361,60 @@ class MonitorApp:
             b.bind('<Leave>', lambda _e: b.configure(bg=st['bg']))
         return b
 
+    def _pill(self, parent, text, cmd, style='outline', size=9, padx=10, pady=4, **kw):
+        """构造灰黑磨砂风抗锯齿圆角按钮。"""
+        return PillButton(parent, text=text, command=cmd, style=style,
+                          size=size, padx=padx, pady=pady, **kw)
+
     def _sep(self, parent):
         """两个小节之间那条 1px 淡分隔线。"""
-        tk.Frame(parent, height=1, bg=RULE_DIM).pack(fill='x', padx=10, pady=(7, 0))
+        sep = tk.Frame(parent, height=1, bg=RULE_DIM)
+        sep.pack(fill='x', padx=10, pady=(7, 0))
+        return sep
 
-    # ---------------- 展开 / 收起 ----------------
+    # ---------------- 三态模式切换（缩略 / 正常 / 展开） ----------------
 
-    def toggle_more(self):
-        """展开 / 收起。收起态就是一个小面板：大数字 + 时间 + 回费效率 + 一行控制键。"""
-        self._more = not self._more
-        if self._more:
-            self._pack_more()
+    def set_view_mode(self, mode: str) -> None:
+        """在 'compact'（缩略）、'normal'（正常）、'expanded'（展开）三态间切换。"""
+        if mode not in ('compact', 'normal', 'expanded'):
+            return
+        self._view_mode = mode
+        self._more = (mode == 'expanded')
+
+        for w in (self.fr_compact, self.head, self._head_sep, self.fr_nums,
+                  self.fr_rate_row, self.fr_ctrl, self.fr_note,
+                  self.fr_more_top, self.fr_more):
+            try:
+                w.pack_forget()
+            except tk.TclError:
+                pass
+
+        pad = dict(padx=10, pady=4)
+        if mode == 'compact':
+            self.fr_compact.pack(fill='both', expand=True, padx=10, pady=7)
         else:
-            self.fr_more_top.pack_forget()
-            self.fr_more.pack_forget()
+            self.head.pack(fill='x')
+            self._head_sep.pack(fill='x', padx=10, pady=(5, 0))
+            if mode == 'expanded':
+                self.fr_more_top.pack(fill='x')
+            self.fr_nums.pack(fill='x', **pad)
+            self.fr_rate_row.pack(fill='x', **pad)
+            self.fr_ctrl.pack(fill='x', **pad)
+            self.fr_note.pack(fill='x', padx=10, pady=(4, 6))
+
+        if hasattr(self, 'mode_bar'):
+            self.mode_bar.set_mode(mode)
         self.btn_more.configure(text='▾' if self._more else '▴')
+        self._sync_ctrl_row()
         self._refit()
 
-    def _pack_more(self):
-        """把展开区铺出来：**打轴器整块插到大数字上面**。
+    def toggle_more(self):
+        """展开 / 收起：在 normal 与 expanded 之间切换（若当前为缩略态则直接展开）。"""
+        self.set_view_mode('normal' if self._view_mode == 'expanded' else 'expanded')
 
-        用户 2026-10-11：「展开是向上展开，打轴器在计数表的上方」。pack 默认只会
-        往末尾追加，想让打轴器跑到常驻区上面，只有 before=self.fr_nums 一条路。
-        手动校准那一行（fr_more）照旧追加在末尾 —— 它在展开区的最下面。
-        """
-        self.fr_more_top.pack(fill='x', before=self.fr_nums)
+    def _pack_more(self):
+        """保持与外部脚本兼容的展开辅助。"""
+        self.set_view_mode('expanded')
 
     def _minimize(self):
         """最小化（任务栏）。再点一下任务栏图标就回来。
@@ -1538,7 +1533,7 @@ class MonitorApp:
             yield
         finally:
             try:
-                self.root.attributes('-alpha', 1.0)
+                self.root.attributes('-alpha', getattr(self, '_window_alpha', 1.0))
             except tk.TclError:
                 pass
 
@@ -1596,15 +1591,13 @@ class MonitorApp:
         现量，得用 _relayout 把中间那一拍遮掉）—— 用户看到的就是面板**整块消失**一瞬。
         实测：这一条修掉之后，展开 / 收起在任何时候都命中缓存。
         """
-        return (bool(self._more), self._panel_w,
-                self.fr_rate_custom.winfo_manager() != '')
+        return (self._view_mode, self._panel_w,
+                self.fr_rate_custom.winfo_manager() != '',
+                int(getattr(self, '_scale_font_size', 18)))
 
     def _apply_wraps(self, w: int) -> None:
-        """按最终宽度把 wraplength 铺一遍（顺序和 _refit_now 里一致）。
-
-        先按基准宽铺一次、再按量出来的宽铺一次：只铺后者的话，上一态留下的窄 wrap
-        会让一行长提示把宽度顶开（_refit_now 上面那段注释踩过同样的坑）。
-        """
+        if self._view_mode == 'compact':
+            return
         base = self._panel_w
         self._set_scale_width(base)
         self._set_wraps(max(360, base - 30))
@@ -1613,7 +1606,7 @@ class MonitorApp:
 
     def _set_scale_width(self, win_w: int) -> None:
         """刻度画布跟着面板宽度走；宽度来自用户拖拽的固定值，不跟着测量结果自激。"""
-        inner = max(220, int(win_w) - 20)
+        inner = max(220, int(win_w) - 22)
         if self.scale_geom.width != inner:
             self.scale_geom.width = inner
             self._scale_key = None
@@ -1640,12 +1633,21 @@ class MonitorApp:
         还会随提示文字换行变化（换台机器、换系统字体缩放又不一样）。所以宽度按状态给
         基准，高度按**内容实际需要**算。
         """
-        # 展开也是一样的宽度（只长高）—— 展开区里宽的东西都得先收进 base。
-        base = self._panel_w
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        # 顺序很重要：**先**把会换行的那些行按基准宽度限住，再量内容要多宽。
-        # 反过来的话，上一拍留下的宽 wraplength 会让一行长提示（「采样正常，这一拍
-        # 没读到画面（未开始）」这种）把收起态从 470px 顶到 800px（实测踩过）。
+        if self._view_mode == 'compact':
+            try:
+                self.root.update_idletasks()
+                need_w = self.root.winfo_reqwidth()
+                need_h = self.root.winfo_reqheight()
+            except Exception:                # noqa: BLE001
+                return
+            w = min(max(240, need_w), max(320, sw - 40))
+            h = min(max(50, need_h), max(120, sh - 80))
+            self._win_w, self._win_h = w, h
+            self._place(w, h)
+            return
+
+        base = self._panel_w
         wrap = max(360, base - 30)
         self._set_scale_width(base)
         self._set_wraps(wrap)
@@ -1655,9 +1657,6 @@ class MonitorApp:
         except Exception:                    # noqa: BLE001  还在建 / 已经销毁
             return
         w = min(max(base, need_w), max(420, sw - 40))
-        # 用 base 而不是算出来的 w：画布宽一旦跟着 w 走就自激（w -> 画布 -> reqw -> w，
-        # 实测直接顶到 609）。这一遍和 _apply_wraps 里那一遍是同一件事 —— 收敛在那儿，
-        # 免得两条路径各写一份、以后改一条漏一条。
         self._apply_wraps(w)
         try:
             self.root.update_idletasks()
@@ -1695,9 +1694,8 @@ class MonitorApp:
                    # 那行就要 509px，而 base 只有 470）。
                    self.lb_prom_title):
             lb.configure(wraplength=wrap)
-        # 打轴器标题那一行右边还挂着两个按钮（重载 / 导入轴…），标题能用的宽度要
-        # 扣掉它们 —— 不扣的话整行 453px，把展开态顶到 473（实测）。
-        self.lb_prom_title.configure(wraplength=max(120, wrap - 185))
+        # 打轴器标题栏左边挂着切换下拉，右边挂着 A-/A+/轴库…/重载，扣掉它们避免顶宽主面板
+        self.lb_prom_title.configure(wraplength=max(90, wrap - 265))
         self.lb_time.configure(wraplength=max(240, min(wrap, 420)))
 
     def _place(self, w, h):
@@ -1747,9 +1745,12 @@ class MonitorApp:
         self._asked_pos = (x, y)
         grip = getattr(self, 'resize_grip', None)
         if grip is not None:
-            grip.place(x=max(0, int(w) - 6), y=HEAD_H, width=6,
-                       height=max(1, int(h) - HEAD_H))
-            grip.lift()
+            if self._view_mode == 'compact':
+                grip.place_forget()
+            else:
+                grip.place(x=max(0, int(w) - 6), y=HEAD_H, width=6,
+                           height=max(1, int(h) - HEAD_H))
+                grip.lift()
         self._keep_taskbar_button()
         # 圆角也顺手核一次（窗口级、跟尺寸无关的属性，不重设本来也不会掉 ——
         # 留着是给「换尺寸这一拍正好赶上重新映射」兜底）。
@@ -1867,10 +1868,25 @@ class MonitorApp:
         want = self._primary_label()
         if self.btn_start.cget('text') != want:
             self.btn_start.configure(text=want)
-        # 回费效率那一行也在这儿刷：Counter 是**懒建**的（第一次 set_layout 才有），
-        # 建好之前那一行只能显示 monitor.cost_rate，建好之后才等于 counter 的档位 ——
-        # 两边不一致时用户会看着一个错的档位去判断帧数，见 _sync_rate_row 的说明。
+        if hasattr(self, 'btn_compact_start') and self.btn_compact_start.cget('text') != want:
+            self.btn_compact_start.configure(text=want)
+        self._sync_compact_dot()
         self._sync_rate_row()
+
+    def _sync_compact_dot(self) -> None:
+        cv = getattr(self, 'cv_compact_dot', None)
+        if cv is None:
+            return
+        if not (self.monitor.alive and self._counting_started):
+            col = FAINT
+        elif self._manual_paused():
+            col = WARN
+        else:
+            col = OK
+        if getattr(self, '_compact_dot_color', None) != col:
+            self._compact_dot_color = col
+            cv.delete('all')
+            cv.create_oval(2, 2, 10, 10, fill=col, outline='')
     def _fit_window(self, now):
         """内容长高 / 长宽了就跟着把窗口放大，别把边上的东西切掉。
 
@@ -1897,22 +1913,22 @@ class MonitorApp:
         # 装 472 的内容，'CSV (L)' 的右半边和时间的最后两位一起没了）。长是单向的，
         # 偶尔被 1px 的抖动骗着多长 1px 无所谓，切掉一个字符才是真丢信息。
         grew = False
+        min_cap_w = 240 if self._view_mode == 'compact' else 420
+        min_cap_h = 54 if self._view_mode == 'compact' else 640
         if need_w > self._win_w:
-            self._win_w = min(need_w, max(420, self.root.winfo_screenwidth() - 40))
+            self._win_w = min(need_w, max(min_cap_w, self.root.winfo_screenwidth() - 40))
             grew = True
         if need_h > self._win_h:
-            self._win_h = min(need_h, max(640, self.root.winfo_screenheight() - 20))
+            self._win_h = min(need_h, max(min_cap_h, self.root.winfo_screenheight() - 20))
             grew = True
         if grew:
             self._place(self._win_w, self._win_h)
 
     def _draw_badge(self):
-        """左上角那个白色菱形徽标（游戏里是「◆C」= 费用，这里写「◆帧」）。"""
+        """左上角菱形徽标（灰黑磨砂主题下：柔白外框 + 冰蓝内衬质感）。"""
         c, s, m = self.cv_badge, 44, 3
         c.delete('all')
         c.create_polygon(s / 2, m, s - m, s / 2, s / 2, s - m, m, s / 2, fill=RULE)
-        # 里面放拉丁字母而不是汉字：tkinter 的 Canvas 文字**不做抗锯齿**，12pt 的
-        # 汉字在 44px 的菱形里会糊成一团（实测放大看过）。游戏里那个「C」也是字母。
         c.create_text(s / 2, s / 2 + 1, text='F', fill=CARD, font=(FONT_NUM, 19))
 
     def _sync_rule(self):
@@ -1979,173 +1995,145 @@ class MonitorApp:
     def _build_ui(self):
         pad = dict(padx=10, pady=4)
 
-        # ---- 标题栏：整条能拖着走；右边三个键 = 展开 / 最小化 / 关闭 ----
-        # 面板分成两块：**常驻区**（大数字 + 一行读数 + 一行按钮）和**展开区**（打轴器 /
-        # 设置 / 诊断）。收起态就是一个小面板 —— 原先一上来铺 9 行按钮加三张预览图，
-        # 用户的原话是「太臃肿了，完全用不了」。
-        #
-        # 2026-10-13（看板批注 ①）：窗内那行「◆ 明日方舟 全局帧数计数器」删了 —— 系统
-        # 标题栏本来就写着同一句话，窗内再写一遍是重复。这一行现在只放 ▼ / − / ×，
-        # 行高从 50 压到 36（三个键 40 -> 34px：Tk 的按钮默认为 bd=2，白吃 4px）。
-        # 拖动照旧接在整条 self.head 上（按钮上按下不走这里，Tk 的事件不往上冒）。
+        # ---- 缩略态（Compact）：仅保留状态灯 + 帧数 + 开始/暂停 + 重置 + 切回正常/展开 ----
+        self.fr_compact = tk.Frame(
+            self.root, bg=CARD, highlightthickness=1, highlightbackground=CARD_BORDER,
+        )
+        cp_in = tk.Frame(self.fr_compact, bg=CARD)
+        cp_in.pack(fill='both', expand=True, padx=8, pady=5)
+        self.cv_compact_dot = tk.Canvas(cp_in, width=12, height=12, bg=CARD, highlightthickness=0)
+        self.cv_compact_dot.pack(side='left', padx=(2, 6))
+        self._compact_dot_color = None
+        self._sync_compact_dot()
+        self.lb_compact_frames = tk.Label(
+            cp_in, text='0', bg=CARD, fg=UI_FG, font=(FONT_NUM, 24),
+            anchor='w', width=5,
+        )
+        self.lb_compact_frames.pack(side='left', padx=(0, 8))
+        self.btn_compact_start = self._pill(
+            cp_in, '开始', self._primary_action, style='primary',
+            size=9, padx=10, pady=4, parent_bg=CARD,
+        )
+        self.btn_compact_start.pack(side='left', padx=(0, 5))
+        self.btn_compact_reset = self._pill(
+            cp_in, '重置', self.clear_count, style='outline',
+            size=9, padx=9, pady=4, parent_bg=CARD,
+        )
+        self.btn_compact_reset.pack(side='left', padx=(0, 8))
+        self.btn_compact_normal = self._pill(
+            cp_in, '正常', lambda: self.set_view_mode('normal'), style='ghost',
+            size=8, padx=6, pady=3, parent_bg=CARD,
+        )
+        self.btn_compact_normal.pack(side='left', padx=1)
+        self.btn_compact_expand = self._pill(
+            cp_in, '展开', lambda: self.set_view_mode('expanded'), style='ghost',
+            size=8, padx=6, pady=3, parent_bg=CARD,
+        )
+        self.btn_compact_expand.pack(side='left', padx=1)
+        for dw in (self.fr_compact, cp_in, self.cv_compact_dot, self.lb_compact_frames):
+            dw.bind('<Button-1>', self._drag_start)
+            dw.bind('<B1-Motion>', self._drag_move)
+            dw.bind('<ButtonRelease-1>', self._drag_end)
+
+        # ---- 标题栏：左三态切换条（缩略 / 正常 / 展开），右展开图标 / 最小化 / 关闭 ----
         self.head = tk.Frame(self.root, bg=UI_BG, height=HEAD_H)
         self.head.pack(fill='x')
         self.head.pack_propagate(False)
+        self.mode_bar = SegmentedModeBar(self.head, on_select=self.set_view_mode, initial='normal')
+        self.mode_bar.pack(side='left', padx=(10, 4), pady=4)
         self.btn_close = self._btn(self.head, '×', self.quit, padx=10, pady=0, bd=0)
         self.btn_close.pack(side='right', padx=(2, 9))
         self.btn_min = self._btn(self.head, '−', self._minimize, padx=10, pady=0, bd=0)
         self.btn_min.pack(side='right', padx=2)
-        # 展开键只留一个小号正三角（看板批注「右上方有展开，x，-键」「展开图标变为正三角」）：
-        # 原来写「▸ 打轴器 / 设置」，比另外两个键加起来还宽 —— 标题栏因此成了整块面板
-        # 最宽的一行（525px），收起态缩不下去。
-        # 用 U+25B4/U+25BE 的小三角，和 × / − 放在一起不会显得过重。
         self.btn_more = self._btn(self.head, '▴', self.toggle_more, padx=9, pady=0, bd=0)
         self.btn_more.pack(side='right', padx=2)
         self.head.bind('<Button-1>', self._drag_start)
         self.head.bind('<B1-Motion>', self._drag_move)
         self.head.bind('<ButtonRelease-1>', self._drag_end)
-        self._sep(self.root)
+        self._head_sep = self._sep(self.root)
 
-        # ---- 常驻①：大数字那一块，照着游戏里的费用显示做 ----
-        # 实测那张 HUD 截图的构成：深炭灰面板上「白色菱形 + 大号白数字」，数字下面压一条
-        # 粗白线。量到的比例是：面板 205x94、数字高 50（占面板高 53%）、
-        # 白线 6px 厚 / 80px 宽（只占面板宽 39%）、贴着左下角。这里照抄这三样。
+        # ---- 常驻①：大数字磨砂悬浮卡片 ----
         self.fr_nums = tk.Frame(self.root, bg=UI_BG)
         self.fr_nums.pack(fill='x', **pad)
-        card = tk.Frame(self.fr_nums, bg=CARD)
+        card = tk.Frame(self.fr_nums, bg=CARD, highlightthickness=1, highlightbackground=CARD_BORDER)
         card.pack(side='left')
-        # 留着给 _sync_rule 用：大数字那一列按「整数位 + '.88'」预留固定宽度，小数出现 /
-        # 消失时谁都不挪窝（实测、算式见 _sync_rule 的注释）。
         self.card = card
         self.cv_badge = tk.Canvas(card, width=44, height=44, bg=CARD, highlightthickness=0)
         self.cv_badge.grid(row=0, column=0, rowspan=2, padx=(11, 10), pady=(12, 0), sticky='n')
         self._draw_badge()
-        # width=1 是故意的：这个 Label **不参与**「本行要多宽」的竞争，宽度由
-        # _sync_rule 里的列 minsize 定死（像素级精确），再用 sticky='we' 撑满那一格。
-        # 直接让 Label 按文本自适应的话，满费时多出那个小数就会把整张卡撑宽（实测
-        # 208 -> 228px，右边三行跟着右移），收起小数又缩回去 —— 8ms 一拍地在抖。
         self.lb_frames = tk.Label(card, text='0', bg=CARD, fg=UI_FG,
                                   font=(FONT_NUM, 40), anchor='w', width=1)
         self.lb_frames.grid(row=0, column=1, padx=(0, NUM_RIGHT_PAD), pady=(6, 0),
                             sticky='we')
-        self.fr_rule = tk.Frame(card, height=5, bg=RULE)
+        self.fr_rule = tk.Frame(card, height=4, bg=RULE)
         self.fr_rule.grid(row=1, column=1, padx=(0, NUM_RIGHT_PAD), pady=(2, 9),
                           sticky='w')
         self._sync_rule()
 
         right = tk.Frame(self.fr_nums, bg=UI_BG)
-        right.pack(side='left', padx=4, pady=6)
-        # 时间这一行 anchor='w'（左对齐）：tk 默认 anchor='center'，文字比分到的
-        # 宽度长时会**两头一起切**（实测切出来第一个字就没了）。左对齐至少从头开始读。
-        # 原来这里还有第三行「状态 …」：文案太长（满费那条 330px、右列只有 292px）总是被
-        # 窗口右边切掉，用户 2026-10-09 说「状态栏可以删掉」，于是整行去掉 —— 它的内容
-        # 分两类，都没有丢：跑动细节在下面「费用条」那行的「通道=」里，真出事的告警在
-        # 「告警：」那行（采样已停会转红写在那里，见 _tick_body 末尾）。
-        # 「时间」上方原来还有一行额外计数（逻辑帧 1X 30/秒 / 满条 n ｜ +x 帧）。
-        # 2026-10-19 按用户要求删掉：常驻区只保留大数字和时间，不再重复计数。
+        right.pack(side='left', padx=8, pady=6)
         self.lb_time = self._label(right, '时间 00:00.00', 13, anchor='w')
         self.lb_time.pack(anchor='w')
 
-        # ---- 常驻②：回费效率（减费 tag）—— 2026-10-11 从展开区挪上来的 ----
-        # 看板批注「回费效率设置放在这里」（箭头指进收起态面板），展开区那一行删掉。
-        # 为什么不自动认：认错档会让绝对帧号整段漂移（差一档就是几百帧），而打轴器
-        # 要的正是绝对帧号。档位取值 = 「一费几个逻辑帧」，和倍速、画面帧率都无关。
+        # ---- 常驻②：回费效率（减费 tag） ----
         rate_row = tk.Frame(self.root, bg=UI_BG, height=RATE_ROW_H)
         rate_row.pack(fill='x', **pad)
         rate_row.pack_propagate(False)
-        self._label(rate_row, '回费效率', 10).pack(side='left')
-        # 初值取 _current_rate()（= 真正在用的那一档），不是「默认 30」—— 见它的说明。
+        self.fr_rate_row = rate_row
+        self._label(rate_row, '回费效率', 10, UI_DIM).pack(side='left')
         self.rate_var = tk.StringVar(value=_rate_label(self._current_rate()))
         self.rate_display_var = tk.StringVar()
         self._rate_labels = {}
         for v, desc in COST_RATE_PRESETS:
             self._rate_labels[desc] = v
         items = list(self._rate_labels) + [RATE_CUSTOM_LABEL]
-        # 不用 OptionMenu：原生指示器是一块方块，既不好看也会挤掉最后一个字。
-        # 改成无指示器的 Menubutton，把倒三角直接写进显示文本里。
-        self.rate_btn = tk.Menubutton(rate_row, textvariable=self.rate_display_var,
-                                      indicatoron=False, bg=CARD_HI, fg=UI_FG,
-                                      activebackground=CARD_HI, activeforeground=UI_FG,
-                                      relief='flat', highlightthickness=0, bd=0,
-                                      font=(FONT_UI, 9), width=13, anchor='w',
-                                      padx=4, pady=1, cursor='hand2')
+        self.rate_btn = tk.Menubutton(
+            rate_row, textvariable=self.rate_display_var,
+            indicatoron=False, bg=CARD, fg=UI_FG,
+            activebackground=CARD_HI, activeforeground=UI_FG,
+            relief='flat', highlightthickness=1, highlightbackground=RING,
+            bd=0, font=(FONT_UI, 9), width=13, anchor='w',
+            padx=6, pady=2, cursor='hand2',
+        )
         self.rate_menu = tk.Menu(self.rate_btn, tearoff=0, bg=CARD, fg=UI_FG,
-                                 activebackground=RULE, activeforeground=UI_BG,
+                                 activebackground=ACCENT_SOFT, activeforeground=UI_FG,
                                  relief='flat', font=(FONT_UI, 9))
         for item in items:
             self.rate_menu.add_command(label=item,
                                        command=lambda v=item: self._on_rate_pick(v))
         self.rate_btn.configure(menu=self.rate_menu)
-        self.rate_btn.pack(side='left', padx=(6, 6))
+        self.rate_btn.pack(side='left', padx=(8, 6))
         self.rate_var.trace_add('write', lambda *_a: self._refresh_rate_display())
         self._refresh_rate_display()
-        # 「自定义」那一截（说明 + 输入框 + 应用）**平时不铺**：2026-10-13 用户「自定义不要
-        # 一直写在外面，选择自定义再显示输入框」。收在一个子 Frame 里按需 pack / forget，
-        # 见 _show_rate_custom —— 整行高度是定死的（RATE_ROW_H），铺不铺都不动面板尺寸。
         self.fr_rate_custom = tk.Frame(rate_row, bg=UI_BG)
         self._label(self.fr_rate_custom, '自定义 %', 9, UI_DIM).pack(side='left')
-        # width=5 而不是 4：三个数字（120）放得下还剩一点余量，整行也还落进基准宽 470。
-        # 1px 描边（highlightthickness）是 2026-10-13 加的：输入框的底 (SUNKEN) 和面板底
-        # 只差 1.1:1，不描边看不出那是一个可以点进去的槽。
         self.en_rate = tk.Entry(self.fr_rate_custom, width=5, bg=SUNKEN, fg=UI_FG,
-                                relief='flat', insertbackground=UI_FG, justify='center',
+                                relief='flat', insertbackground=ACCENT, justify='center',
                                 font=(FONT_MONO, 10), highlightthickness=1,
                                 highlightbackground=RING)
         self.en_rate.pack(side='left', padx=(4, 4))
-        # （原来这儿绑着 <Return>「回车就应用」——2026-10-12 按用户要求删了，只能点「应用」。）
-        self._btn(self.fr_rate_custom, '应用', self.apply_rate_entry,
-                  style='outline', pady=0, bd=0).pack(side='left', padx=3)
-        # 初值是收着的（只在左上那个「自定义」下拉项被选中时才铺出来）。
+        self._pill(self.fr_rate_custom, '应用', self.apply_rate_entry,
+                   style='outline', size=8, padx=8, pady=2).pack(side='left', padx=3)
         self._show_rate_custom(False)
 
-        # ---- 常驻④：控制键 ----
-        # 看板批注：「改成校准」「开始和暂停合并」。这一轮按读哪儿命名：PC端 / 窗口。
+        # ---- 常驻④：圆角控制键行 ----
         ctrl = tk.Frame(self.root, bg=UI_BG)
         ctrl.pack(fill='x', **pad)
-        self.fr_ctrl = ctrl          # 控制行（自检和布局都按它找按钮）
-        # 尖角前不留空格：'▾' 和空格一共 26px，控制行是收起态最宽的一行，去掉它
-        # 整行才落进 470（实测 132 -> 121）。
-        self.btn_src = self._btn(ctrl, '校准：PC端▾',
-                                 self._src_menu, style='outline', padx=7, pady=0, bd=0)
+        self.fr_ctrl = ctrl
+        self.btn_src = self._pill(ctrl, '校准：PC端▾',
+                                  self._src_menu, style='outline', size=9, padx=10, pady=4)
         self.btn_src.pack(side='left', padx=(0, 6))
-        # 开始 / 暂停二合一：没在数 -> 开始；在数 -> 暂停；按了暂停 -> 继续。
-        # 三态的字由 _sync_ctrl_row 每拍算，动作在 _primary_action。
-        # 2026-10-13（看板批注 ⑦）四颗键分档：暂停 = 主（白底深字）、校准 = 次（1px 描边）、
-        # 手动校准 / 清零 = ghost（纯文字）。原来四颗同底色同权重、都 44px 高，一眼看不出
-        # 该点哪个；现在 34px 高（Tk 按钮的地板高度），一行少 10px。
-        self.btn_start = self._btn(ctrl, '开始', self._primary_action, style='primary',
-                                   pady=0, bd=0)
-        self.btn_start.pack(side='left', padx=2)
-        self.btn_clear = self._btn(ctrl, '清零', self.clear_count, style='ghost',
-                                   pady=0, bd=0)
+        self.btn_manual = self._pill(ctrl, '手动校准', self.manual_calib,
+                                     style='ghost', size=9, padx=9, pady=4)
+        self.btn_manual.pack(side='left', padx=(0, 4))
+        self.btn_start = self._pill(ctrl, '开始', self._primary_action, style='primary',
+                                    size=9, padx=12, pady=4)
+        self.btn_start.pack(side='left', padx=3)
+        self.btn_clear = self._pill(ctrl, '清零', self.clear_count, style='ghost',
+                                    size=9, padx=9, pady=4)
         self.btn_clear.pack(side='left', padx=2)
-        # （「CSV」那个按钮 2026-10-11 按用户要求删了 ——用户原话「csv 是什么，删掉」。
-        #   层里那个逐帧记录能力（live.set_csv_path + run_monitor 的 --csv）留着：
-        #   离线工具和自检还在用它，只是界面上再也不露这个开关。）
 
-        # 控制行右边这两个键（2026-10-11 第四 / 五轮）。
-        # 它们原来自己占一行（fr_window），下面还挂着一段多行「教程」（lb_window_hint）。
-        # 用户第四轮的原话：「把读取窗口功能中的框选费用条替换手动校准，原有的手动校准
-        # 删除；置顶中删除默认置顶；下方的教程删除，两种模式的窗口大小不变，不需要展开」；
-        # 第五轮又加了一句「pc端也加入手动校准功能」。
-        #   1. 「手动校准」**两种模式都有**，但两边不是同一件事（分派见 manual_calib）：
-        #      PC端挪的是推算出来的 ROI（二级窗口），窗口是**对着参照图圈**条槽；
-        #   2. 并进这一行（不用展开就够得着），而且两种模式**都铺**；
-        #   3. 原来这儿还有个「置顶」键 —— 用户 2026-10-11 说「窗口模式置顶删除，
-        #      默认置顶」，所以键没了，改成选完窗口**自动钉**（见 _pin_window）。
-        #      敢默认钉是因为第 39 轮已经把「每 0.7 秒无条件重钉」（= 面板每 0.7 秒
-        #      被盖一下，用户报的「窗口会闪」）改成「先复核再动手」（见 _keep_pin），
-        #      钉上之后稳态一个系统调用都不发。
-        self.btn_manual = self._btn(ctrl, '手动校准', self.manual_calib,
-                                    style='ghost', pady=0, bd=0)
-        self.btn_manual.pack(side='left', padx=3, before=self.btn_start)
-
-        # ---- 常驻④：提示行（面板用来说话的那一行）----
-        # 提示行：只在「刚点过什么」之后才有一句话，说完自己清空（见 _set_note）。
-        # height=1：原来是 2 行高，于是这块地方永远空着两行 —— 用户要的「尽量缩小」。
-        # 2026-10-13：再往里收一层 —— 标签塞进一个 NOTE_H(22px) 的定高 Frame，
-        # 用 place 摆（place 不参与尺寸传播，Frame 才钉得住；pack 进去的话 33px 的
-        # 自然高又会把 Frame 顶开）。面板因此矮 11px。
+        # ---- 常驻⑤：定高状态行 ----
         self.fr_note = tk.Frame(self.root, bg=UI_BG, height=NOTE_H)
         self.fr_note.pack(fill='x', padx=10, pady=(4, 6))
         self.fr_note.pack_propagate(False)
@@ -2153,35 +2141,35 @@ class MonitorApp:
                                    height=1)
         self.lb_note.place(relx=0, rely=0.5, anchor='w', relwidth=1.0)
 
-        # ================= 展开区（默认收起，点 ▸ 才出来）=================
-        # 2026-10-11 拆成两块（用户：「展开是向上展开，打轴器在计数表的上方」）：
-        #   fr_more_top —— 打轴器这一块（标题 + 刻度表）。它要在**大数字上面**，
-        #                  所以展开时是插进常驻区、不是追加到末尾（见 _pack_more）。
-        #   fr_more     —— 展开区最下面那一行（手动校准…），追加在末尾。
-        # （原来这里还有一条 _sep：展开时它和标题行下面那条只隔 8px，看过去像一条画歪了的
-        #   双线。2026-10-13 按看板批注 ② 删掉 —— 标题行下面那条本来就够了。）
+        # ================= 展开区（向上展开打轴器） =================
         self.fr_more_top = tk.Frame(self.root, bg=UI_BG)
 
-        # ---- 打轴器（提词器）：导入 md 轴文件后，到帧就显示那一条 ----
         prom = tk.Frame(self.fr_more_top, bg=UI_BG)
         prom.pack(fill='x', **pad)
         head = tk.Frame(prom, bg=UI_BG)
         head.pack(fill='x')
-        self.lb_prom_title = self._label(head, '打轴器 · 未导入', 10, UI_DIM)
+        self.lb_prom_title = self._label(head, '打轴器 · 未导入', 10, UI_FG)
+        # 快速切换轴下拉菜单
+        self.prom_menu = tk.Menu(head, tearoff=0, bg=CARD, fg=UI_FG,
+                                 activebackground=ACCENT_SOFT, activeforeground=UI_FG,
+                                 relief='flat', font=(FONT_UI, 9))
+        self.prom_menu_btn = tk.Menubutton(
+            head, text='切换轴 ▾', indicatoron=False, bg=CARD, fg=UI_DIM,
+            activebackground=CARD_HI, activeforeground=UI_FG,
+            relief='flat', highlightthickness=1, highlightbackground=RING,
+            bd=0, font=(FONT_UI, 8), padx=4, pady=1, cursor='hand2',
+            menu=self.prom_menu,
+        )
         self.lb_prom_title.pack(side='left')
-        # 「导入轴…」= 开那个独立小窗（看板批注第 6 条），不是直接弹文件选择框 ——
-        # 窗口里既能拖 md 进来，也能直接写。
-        # （「◀ 回看 / 现在 ▶」两颗翻条键 2026-10-13 按用户要求删了 —— 原话「回看现在
-        #   是什么加的功能，删掉」。它们只是把刻度表**画哪一段**往回拨 30 帧，指针 / 帧号
-        #   / 计数全都不动，打轴时看的是指针那一行，用不上。连带 _prom_shift /
-        #   _prom_scroll()、scale.py 的 Layout.now、渲染层那条「现在」灰线一起清掉。）
-        # pack(side='right') 是从右往左摆，这里写的顺序就是屏幕上从右到左的顺序。
+        self.prom_menu_btn.pack(side='left', padx=(4, 0))
+        self._refresh_prom_menu()
+
         for text, style, cmd in (('重载', 'ghost', self.reload_timeline),
-                                 ('导入轴…', 'outline', self.open_axis_dialog)):
-            self._btn(head, text, cmd, style=style, padx=6, pady=0, bd=0).pack(
-                side='right', padx=3)
-        # 刻度表：按帧等比例摆在一条竖直刻度上，指针（白线）钉在正中不动。
-        # 帧数上涨 -> 整条刻度**向上滚**（走过去的轴往上、变暗）—— 第 34 节翻的方向。
+                                 ('轴库…', 'outline', self.open_axis_dialog),
+                                 ('A+', 'ghost', lambda: self.adjust_scale_font(2)),
+                                 ('A-', 'ghost', lambda: self.adjust_scale_font(-2))):
+            self._pill(head, text, cmd, style=style, size=8, padx=5, pady=2).pack(
+                side='right', padx=1)
         self.cv_scale = tk.Canvas(prom, width=self.scale_geom.width,
                                   height=self.scale_geom.height,
                                   bg=self.scale_theme.bg, highlightthickness=0)
@@ -2269,7 +2257,8 @@ class MonitorApp:
         # 轴用「逐条内容」当指纹（Cue 是普通 dataclass，不可哈希）：几十条轴做一次
         # 元组比较只花几十微秒，比重画的 6 ms 便宜两个数量级。
         key = (float(frame_f), int(done),
-               id(self.scale_geom), int(round(self.scale_geom.width)),
+               int(getattr(self.scale_geom, 'font_size', 18)),
+               int(round(self.scale_geom.width)),
                tuple((c.frame, c.text) for c in cues))
         if key == self._scale_key:
             return
@@ -2632,7 +2621,18 @@ class MonitorApp:
         self._counting_started = False
         self.monitor.set_manual_pause(False)
         self.monitor.reset()
+        self._smooth_frame_f = 0.0
+        self._smooth_target_f = 0.0
+        self._smooth_running = False
+        self._smooth_rate_fps = 0.0
+        self._smooth_last_t = time.perf_counter()
         self._show_zero()
+        if self.prompter.timeline is not None:
+            p = self.prompter.update(0)
+            self._set_text('prom_title', self.lb_prom_title, self._prom_title(p.done, p.total))
+            self._prom_state = (0.0, self.prompter.timeline.cues, p.done)
+            self._scale_key = None
+            self._redraw_scale()
         self._sync_ctrl_row()
         # 刚停过：看门狗从这一刻重新计时，否则切完模式立刻报一次「采样已停」
         self._last_ticks = self.monitor.stats.ticks
@@ -2664,6 +2664,8 @@ class MonitorApp:
     def _show_zero(self):
         """立刻把大数字 / 时间按回 0（不等下一拍采样）。"""
         self._set_text('frames', self.lb_frames, '0')
+        if hasattr(self, 'lb_compact_frames'):
+            self._set_text('compact_frames', self.lb_compact_frames, '0')
         self._sync_rule()
         self._set_text('time', self.lb_time, '时间 00:00.00')
 
@@ -3444,19 +3446,23 @@ class MonitorApp:
 
     def load_timeline(self, path: str):
         try:
-            with open(path, encoding='utf-8-sig') as fh:      # utf-8-sig 顺带吃掉 BOM
+            with open(path, encoding='utf-8-sig') as fh:
                 text = fh.read()
         except OSError:
             self._set_note('导入失败请重试')
             return
         self._timeline_path = os.path.abspath(path)
-        self._set_axis_text(text)       # 顺手填进输入框，接着就能在面板里改
+        self._set_axis_text(text)
         tl = parse_lines(text.splitlines(), source=self._timeline_path)
         if not tl.cues:
             self._set_note('导入失败请重试')
             return
         self._use_timeline(tl)
-        self._set_note('应用完成')       # 导入 = 直接把这份轴应用到提词器
+        self._refresh_prom_menu()
+        if self._axis_dlg is not None:
+            self._axis_dlg.set_active_path(self._timeline_path)
+            self._axis_dlg.set_text(text, path=self._timeline_path)
+        self._set_note('应用完成')
 
     def reload_timeline(self):
         """重新解析当前轴：来自文件就重读文件，来自面板就重新解析输入框。"""
@@ -3467,89 +3473,120 @@ class MonitorApp:
             self.apply_axis_text()
             return
 
-    def open_axis_dialog(self):
-        """「导入轴…」：弹一个**独立小窗**（看板批注第 6 条）。
-
-        看板原话：「展开后加一个导入按钮 / 点击后打开新窗口，新窗口实现拖入 md 文件
-        和直接输入轴」。以前是一个常驻在展开区里的大文本框，把打轴器挤成半屏、而它
-        大部分时间是空的；挪进窗口之后展开区第一屏就只剩打轴器。
-
-        「拖进来」要 tkinterdnd2（可选依赖，见文件顶 _HAS_DND）：装了就能把 md 拖
-        进文本框；没装就点「选择 md 文件…」，其余功能一模一样。
-        """
-        if self._axis_win is not None:                 # 已经开着：抬到前面就行
-            self._axis_win.deiconify()
-            self._axis_win.lift()
-            self._axis_win.focus_force()
+    def _refresh_prom_menu(self) -> None:
+        menu = getattr(self, 'prom_menu', None)
+        if menu is None:
             return
-        top = tk.Toplevel(self.root)
-        self._axis_win = top
-        top.configure(bg=UI_BG)
-        # 面板自己是置顶的，这个窗也得置顶，否则一开就被面板压住看不见。
-        top.attributes('-topmost', True)
-        top.overrideredirect(True)
-        pad = dict(padx=10, pady=6)
-        row = tk.Frame(top, bg=UI_BG)
-        # 完整说明（含「怎么装拖拽」那句）折进右上角那个 ?；平时只留一行说人话的提示。
-        # 提示行 2026-10-13：原来不管装没装 tkinterdnd2，都把 pip install 印给用户看，
-        # 而且那句用的是最暗的 FAINT（在 UI_BG 上实测 2.96:1）。
-        help_lab = self._label(top, AXIS_HELP, 9, FAINT, anchor='w', justify='left')
+        menu.delete(0, 'end')
+        entries = self.timeline_store.list_entries() if hasattr(self, 'timeline_store') else []
+        if entries:
+            for ent in entries[:20]:
+                cur_mark = '● ' if (self._timeline_path and os.path.normcase(self._timeline_path) == os.path.normcase(ent.path)) else '   '
+                stem = os.path.splitext(ent.name)[0]
+                menu.add_command(
+                    label=f'{cur_mark}{stem}  [{ent.cue_count}条]',
+                    command=lambda p=ent.path: self.load_timeline(p),
+                )
+            menu.add_separator()
+        menu.add_command(label='打开轴库与编辑器…', command=self.open_axis_dialog)
 
-        def toggle_help():
-            if help_lab.winfo_manager():
-                help_lab.pack_forget()
-            else:
-                help_lab.pack(fill='x', **pad, before=row)
-            _place_dialog(top, self.root)          # 展开会变高，重新夹一次
+    def adjust_scale_font(self, delta: int) -> None:
+        """调节打轴器滚动刻度字号（13..26），同步适配行高与防重叠间距并持久化。"""
+        new_sz = max(13, min(26, int(getattr(self, '_scale_font_size', 18)) + int(delta)))
+        if new_sz == getattr(self, '_scale_font_size', 18):
+            return
+        self._scale_font_size = new_sz
+        self.scale_geom = self.scale_geom.with_font_size(new_sz)
+        self._scale_key = None
+        save_ui_prefs(self.settings_path, scale_font_size=new_sz)
+        if self._prom_state is not None:
+            self._redraw_scale()
+        else:
+            self._draw_scale_hint()
 
-        _dialog_header(top, '导入 / 编辑轴', self._close_axis_dialog, on_hint=toggle_help)
-        self._label(top, '把 md 轴文件拖进来，或在这里直接写（帧号开头）', 9, UI_DIM,
-                    anchor='w', justify='left').pack(fill='x', **pad)
-        row.pack(fill='x', **pad)
-        for text, cmd, style in (('应用到提词器', self.apply_axis_text, 'primary'),
-                                 ('选择 md 文件…', self.import_timeline, 'outline'),
-                                 ('清空', self.clear_axis_text, 'ghost'),
-                                 ('保存为 md', self.save_axis_text, 'ghost')):
-            self._btn(row, text, cmd, style=style).pack(side='left', padx=3)
+    def _on_editor_apply(self, text: str, path: str | None) -> bool:
+        src = os.path.abspath(path) if path else '(轴窗口)'
+        tl = parse_lines(text.splitlines(), source=src)
+        if not tl.cues:
+            self._set_note('导入失败请重试')
+            return False
+        self._timeline_path = os.path.abspath(path) if path else None
+        self._axis_text = text
+        self._use_timeline(tl)
+        self._refresh_prom_menu()
+        self._set_note('应用完成')
+        return True
 
-        self.txt_axis = tk.Text(top, height=14, width=54, bg=SUNKEN, fg=UI_FG,
-                                relief='flat', insertbackground=UI_FG,
-                                selectbackground=CARD_HI, font=(FONT_MONO, 10),
-                                wrap='word', undo=True)
-        self.txt_axis.pack(fill='both', expand=True, **pad)
-        self.txt_axis.insert('1.0', self._axis_text)
-        # （Esc / Ctrl+Enter 两个键 2026-10-12 删了：用户要求「把快捷键删掉」，
-        #   退出走窗口右上角的 ×，应用走下面那个「应用到提词器」按钮。）
-        top.protocol('WM_DELETE_WINDOW', self._close_axis_dialog)
-        if _HAS_DND:
+    def _on_editor_delete_active(self) -> None:
+        self._timeline_path = None
+        self.prompter.set_timeline(None)
+        self._memo.pop('prom_title', None)
+        self.lb_prom_title.configure(text=self._prom_title())
+        self._prom_state = None
+        self._draw_scale_hint()
+        self._refresh_prom_menu()
+
+    def _on_editor_font_change(self, size: int) -> None:
+        self._editor_font_size = int(size)
+        save_ui_prefs(self.settings_path, editor_font_size=self._editor_font_size)
+
+    def open_axis_dialog(self):
+        """打开分栏式「轴库与小型文件编辑器」独立窗口。"""
+        if self._axis_dlg is not None and self._axis_win is not None:
             try:
-                self.txt_axis.drop_target_register(DND_FILES)
-                self.txt_axis.dnd_bind('<<Drop>>', self._axis_drop)
-            except Exception:                          # noqa: BLE001  环境缺 DnD 就当没装
+                if self._axis_win.winfo_exists():
+                    self._axis_dlg.lift()
+                    return
+            except tk.TclError:
                 pass
-        self.txt_axis.focus_set()
-        _place_dialog(top, self.root)
+            self._axis_dlg = None
+            self._axis_win = None
+            self.txt_axis = None
+
+        dlg = TimelineEditorDialog(
+            self.root,
+            self.timeline_store,
+            active_path=self._timeline_path,
+            initial_text=self._axis_text,
+            editor_font_size=self._editor_font_size,
+            get_current_frame=lambda: self.monitor.counter.elapsed if self.monitor.counter else 0,
+            on_apply=self._on_editor_apply,
+            on_delete_active=self._on_editor_delete_active,
+            on_list_change=self._refresh_prom_menu,
+            on_font_change=self._on_editor_font_change,
+            on_close=self._on_axis_dlg_closed,
+            dnd_drop_cb=self._axis_drop,
+        )
+        self._axis_dlg = dlg
+        self._axis_win = dlg.top
+        self.txt_axis = dlg.txt_axis
+
+    def _on_axis_dlg_closed(self, text: str) -> None:
+        self._axis_text = text
+        self.txt_axis = None
+        self._axis_win = None
+        self._axis_dlg = None
 
     def _close_axis_dialog(self):
-        """关窗口：把窗口里的文本收回缓冲区（关着的时候以缓冲区为准）。"""
-        if self._axis_win is None:
-            return
-        if self.txt_axis is not None:
-            self._axis_text = self.txt_axis.get('1.0', 'end')
-        self.txt_axis = None
-        self._axis_win.destroy()
-        self._axis_win = None
+        if self._axis_dlg is not None:
+            self._axis_dlg.close()
+        elif self._axis_win is not None:
+            if self.txt_axis is not None:
+                self._axis_text = self.txt_axis.get('1.0', 'end')
+            self.txt_axis = None
+            self._axis_win.destroy()
+            self._axis_win = None
 
     def _axis_read(self) -> str:
-        """当前轴文本：窗口开着就取窗口里的，关着就取缓冲区。"""
+        if self._axis_dlg is not None:
+            return self._axis_dlg.get_text()
         if self.txt_axis is not None:
             return self.txt_axis.get('1.0', 'end')
         return self._axis_text
 
     def _axis_drop(self, event):
-        """把拖进来的文件当轴文件读（一次拖多个就取第一个）。"""
         try:
-            files = self.txt_axis.tk.splitlist(event.data)
+            files = self.txt_axis.tk.splitlist(event.data) if self.txt_axis is not None else []
         except Exception:                              # noqa: BLE001
             files = []
         if files:
@@ -3562,15 +3599,20 @@ class MonitorApp:
         if not tl.cues:
             self._set_note('导入失败请重试')
             return
-        self._timeline_path = None      # 轴现在来自面板，不再是某个文件
+        self._timeline_path = None
         self._use_timeline(tl)
+        self._refresh_prom_menu()
         self._set_note('应用完成')
 
     def save_axis_text(self):
-        """把轴窗口里的文本存成 md 文件（存完仍以窗口内容为准）。"""
+        """把轴窗口里的文本存成 md 文件。"""
+        if self._axis_dlg is not None:
+            if self._axis_dlg._action_save_as():
+                self._set_note('应用完成')
+            return
         text = self._axis_read()
         if not text.strip():
-            self._set_note('导入失败请重试')     # 轴相关的动作没成，就是这一句
+            self._set_note('导入失败请重试')
             return
         path = filedialog.asksaveasfilename(
             parent=self.root, title='把轴保存成 md 文件', defaultextension='.md',
@@ -3580,33 +3622,30 @@ class MonitorApp:
             return
         with open(path, 'w', encoding='utf-8') as fh:
             fh.write(text.rstrip('\n') + '\n')
+        self._refresh_prom_menu()
         self._set_note('应用完成')
 
     def clear_axis_text(self):
-        """只清空轴文本；已经在跑的提词轴不动。"""
         self._axis_text = ''
-        if self.txt_axis is not None:
+        if self._axis_dlg is not None:
+            self._axis_dlg._action_clear()
+        elif self.txt_axis is not None:
             self.txt_axis.delete('1.0', 'end')
 
     def _maps_dir(self) -> str:
         d = os.path.join(os.getcwd(), 'maps')
-        return d if os.path.isdir(d) else os.getcwd()
+        os.makedirs(d, exist_ok=True)
+        return d
 
     def _set_axis_text(self, text: str) -> None:
-        """把文本记进缓冲区；轴窗口开着的话，顺手同步到窗口里。"""
         self._axis_text = text
-        if self.txt_axis is not None:
+        if self._axis_dlg is not None:
+            self._axis_dlg.set_text(text, path=self._timeline_path)
+        elif self.txt_axis is not None:
             self.txt_axis.delete('1.0', 'end')
             self.txt_axis.insert('1.0', text)
 
     def _prom_title(self, done=None, total=None) -> str:
-        """打轴器标题那一行写什么。
-
-        2026-10-13（看板批注 ③）：不再把**内部标记**印出来。原来直接拿
-        Timeline.name —— 从面板里手打的轴 source 是 '(轴窗口)'，于是标题里出现一个
-        看不懂的「(轴窗口)」。现在：没导入写「未导入」、没来自文件写「手写轴」、
-        导入了才写文件名。
-        """
         tl = self.prompter.timeline
         if tl is None:
             return '打轴器 · 未导入'
@@ -3617,12 +3656,22 @@ class MonitorApp:
         return '打轴器 · %s ｜ %s/%d' % (name, '0' if done is None else done, n)
 
     def _use_timeline(self, tl) -> None:
-        """装上一份新轴（不管是 md 来的还是面板文本来的）。"""
         self.prompter.set_timeline(tl)
+        self._memo.pop('prom_title', None)
         self.lb_prom_title.configure(text=self._prom_title())
         self._prom_state = None
-        self._draw_scale_hint()
-        # （原来这里往「下一条 … 还差 N 帧」那一行写提示，2026-10-11 那行删了。）
+        if tl is not None and tl.cues:
+            cur_f = self.monitor.counter.elapsed if self.monitor.counter is not None else 0
+            p = self.prompter.update(cur_f)
+            self._smooth_frame_f = float(cur_f)
+            self._smooth_target_f = float(cur_f)
+            self._smooth_last_t = time.perf_counter()
+            self.lb_prom_title.configure(text=self._prom_title(p.done, p.total))
+            self._prom_state = (float(cur_f), tl.cues, p.done)
+            self._scale_key = None
+            self._redraw_scale()
+        else:
+            self._draw_scale_hint()
 
     # ---------------- 刻度表 ----------------
 
@@ -3665,22 +3714,52 @@ class MonitorApp:
             self._scale_item = cv.create_image(0, 0, anchor='nw')
         cv.itemconfigure(self._scale_item, image=self._scale_photo)
 
+    def _advance_smooth_frame(self, target_f: float, running: bool,
+                              rate_fps: float, now: float | None = None) -> float:
+        """平滑插值当前展示帧号，消除 30Hz/60Hz 采样节拍差引起的滚轴抖动。"""
+        t = time.perf_counter() if now is None else float(now)
+        self._smooth_target_f = float(target_f)
+        self._smooth_running = bool(running)
+        self._smooth_rate_fps = float(rate_fps) if running else 0.0
+
+        cur = self._smooth_frame_f
+        if cur is None or abs(target_f - cur) > 6.0:
+            self._smooth_frame_f = float(target_f)
+            self._smooth_last_t = t
+            return self._smooth_frame_f
+
+        dt = max(0.0, min(0.05, t - self._smooth_last_t))
+        self._smooth_last_t = t
+        if dt <= 0.0:
+            return cur
+
+        aim = float(target_f)
+        if running and rate_fps > 0.0:
+            aim += min(0.35, rate_fps * dt * 0.5)
+        tau = 0.024 if running else 0.018
+        alpha = 1.0 - math.exp(-dt / tau)
+        nxt = cur + (aim - cur) * alpha
+        if not running and abs(target_f - nxt) < 0.015:
+            nxt = float(target_f)
+        self._smooth_frame_f = nxt
+        return nxt
+
     def _update_prompter(self, res):
         if self.prompter.timeline is None or res is None:
             return
         p = self.prompter.update(res.elapsed)
         tl = self.prompter.timeline
-        self.lb_prom_title.configure(text=self._prom_title(p.done, p.total))
+        self._set_text('prom_title', self.lb_prom_title, self._prom_title(p.done, p.total))
 
-        # 刻度用带小数的帧号：满费走挂钟时那才是精确值，刻度也能一格一格地滑，而不是
-        # 整帧整帧地跳。轴逻辑那边照旧用整数（和离线 CSV 里的绝对帧号是同一个）。
-        frame_f = res.elapsed_f if res.mode.startswith('clock') else float(res.elapsed)
-        self._prom_state = (frame_f, tl.cues, p.done)
+        raw_f = float(res.elapsed_f) if (res.mode.startswith('clock') or res.elapsed_f >= float(res.elapsed)) else float(res.elapsed)
+        if res.running:
+            m_val = float(res.m) if (res.m == res.m and res.m > 0) else 1.0
+            rate_fps = 6.0 if res.bullet else 30.0 * m_val
+        else:
+            rate_fps = 0.0
+        smooth_f = self._advance_smooth_frame(raw_f, bool(res.running), rate_fps)
+        self._prom_state = (round(smooth_f, 2), tl.cues, p.done)
         self._redraw_scale()
-
-        # （「下一条 … 还差 N 帧（≈ x 秒）」那一行 2026-10-11 按用户要求删了 ——
-        #   「状态描述全部删掉」。这点信息刻度表上本来就画着：指针下面紧挨着的那条
-        #   高亮行就是下一条，指针到它之间那条青柱的长度就是还差多少。）
 
     def quit(self):
         try:
@@ -3690,6 +3769,7 @@ class MonitorApp:
                 self._window_src = None
             self._release_pin()
         finally:
+            clear_timer_resolution(1)
             self.root.destroy()
 
     # ---------------- 每帧刷新 ----------------
@@ -3830,11 +3910,16 @@ class MonitorApp:
             elif self._full_ticks > 0:
                 self._full_ticks -= 1
             if self._full_ticks > 0:
-                # 看板批注「帧数计算 2 位但显示一位小数节省空间」：内部仍然按
-                # elapsed_f 的**两位**精度算，只是大数字印一位 —— 面板就窄了。
-                self._set_text('frames', self.lb_frames, '%.1f' % res.elapsed_f)
+                disp_f = '%.1f' % res.elapsed_f
             else:
-                self._set_text('frames', self.lb_frames, str(res.elapsed))
+                disp_f = str(res.elapsed)
+            self._set_text('frames', self.lb_frames, disp_f)
+            if hasattr(self, 'lb_compact_frames'):
+                self._set_text('compact_frames', self.lb_compact_frames, disp_f)
+            rule_col = ACCENT if (res.running and not self._manual_paused() and self._counting_started) else RULE
+            if self._memo.get('rule_col') != rule_col:
+                self._memo['rule_col'] = rule_col
+                self.fr_rule.configure(bg=rule_col)
             self._sync_rule()      # 白线 / 数字那一格：只跟整数位数走
             self._set_text('time', self.lb_time,
                            '时间 %s' % _fmt_time(res.elapsed_f / 30.0))

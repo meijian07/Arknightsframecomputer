@@ -37,9 +37,10 @@ a = Analysis(
     # 比实测值右移 9px —— 计数器能用，但「条空到第一个像素」那段会数不准。
     datas=[(os.path.join(ROOT, 'templates'), 'templates'),
            (os.path.join(ROOT, 'src', 'akframe', 'resolutions_measured.json'), 'akframe'),
+           (os.path.join(ROOT, 'src', 'akframe', 'web', 'static'), 'akframe/web/static'),
            (os.path.join(ROOT, 'assets', 'logo', 'afc', 'afc.ico'), 'assets/logo/afc')],
-    # akframe.ui 是在 main() 里才 import 的，静态分析看不到，必须显式收集
-    hiddenimports=collect_submodules('akframe'),
+    # akframe.ui / akframe.web / aiohttp 在入口里动态 import，必须显式收集
+    hiddenimports=collect_submodules('akframe') + collect_submodules('aiohttp'),
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

@@ -49,6 +49,10 @@ jobs:
       - name: Package Windows build
         shell: pwsh
         run: |
+          if ((Test-Path -LiteralPath "maps\example.md") -and (-not (Test-Path -LiteralPath "dist\AFC\maps\example.md"))) {
+            New-Item -ItemType Directory -Force -Path "dist\AFC\maps" | Out-Null
+            Copy-Item -LiteralPath "maps\example.md" -Destination "dist\AFC\maps\example.md"
+          }
           $tag = "${{ github.ref_name }}"
           $asset = "AFC-$tag-win64.zip"
           Compress-Archive -Path "dist\AFC\*" -DestinationPath $asset -CompressionLevel Optimal

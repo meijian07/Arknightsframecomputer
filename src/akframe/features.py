@@ -852,7 +852,9 @@ def read_speed(roi: np.ndarray, layout: Layout, templates=()) -> SpeedReading:
         # 让挂钟通道按既有规则冻结，而不是硬按 1 倍速补帧。
         return SpeedReading(digit_ratio=0.0, corr_2x=float('nan'), has_digit=False,
                             m=float('nan'), bullet=False, conf='low')
-    thr = rel_threshold(roi)
+    med = float(np.median(roi))
+    mx = float(roi.max())
+    thr = med + REL_THR * (mx - med)
     r0, r1 = layout.speed.band_rows(*SPEED_DIGIT_BAND)
     c0, c1 = layout.speed.cols_range(*SPEED_DIGIT_COLS)
     band = roi[r0:r1 + 1, c0:c1 + 1]
@@ -875,7 +877,6 @@ def read_speed(roi: np.ndarray, layout: Layout, templates=()) -> SpeedReading:
         ar0, ar1 = layout.speed.band_rows(*SPEED_ARROW_BAND)
         arrow = roi[ar0:ar1 + 1, :]
         hi = float(np.percentile(roi, 99.0))
-        med = float(np.median(roi))
         if hi - med >= ARROW_MIN_CONTRAST:
             thr_arrow = med + ARROW_REL * (hi - med)
             arrow_mask = arrow >= thr_arrow
@@ -898,13 +899,16 @@ def read_speed(roi: np.ndarray, layout: Layout, templates=()) -> SpeedReading:
                             glyph=glyph)
 
     # 归一化：按钮有亮/暗两种渲染，绝对值阈值和直接比较都会失效，
-    # 用 (值 - 中位数) / (峰值 - 中位数) 归一化后再比形状。
-    med = float(np.median(roi))
-    span = max(1.0, float(roi.max()) - med)
-    norm_roi = np.clip((roi.astype(np.float32) - med) / span, 0.0, 1.0)
-    norm = norm_roi[r0:r1 + 1, c0:c1 + 1]
+    # 复用已算好的 med / mx，Pass 1/2 仅归一化局部 33x111 切片，避免每拍分配整张 float32 ROI。
+    span = max(1.0, mx - med)
+    inv_span = 1.0 / span
+
+    def _norm_patch(patch: np.ndarray) -> np.ndarray:
+        return np.clip((patch.astype(np.float32) - med) * inv_span, 0.0, 1.0)
+
+    norm = _norm_patch(band)
     bh, bw = norm.shape
-    rh, rw = norm_roi.shape
+    rh, rw = roi.shape
 
     # 先做零平移快路径（已对齐场景 0 额外开销）
     digit_tpls = []
@@ -923,25 +927,36 @@ def read_speed(roi: np.ndarray, layout: Layout, templates=()) -> SpeedReading:
             best_m, best_corr = m_val, c
 
     # 若零平移全局最高分低于采纳门限 CORR_2X_MIN（0.60，常见于不同分辨率 / ui_scaler
-    # 带来的 ±10px 偏移），再对所有数字模板统一执行小范围 2D 平移兜底搜索。
+    # 带来的 ±10px 偏移）：先试同尺寸缓存偏移快路径，未达高置信度再走粗到细向量化 2D 搜索。
     if digit_tpls and best_corr < CORR_2X_MIN:
-        dy_max = max(4, min(10, rh // 14))
-        dx_max = max(6, min(14, rw // 12))
-        step = 2
-        for m_val, tpl in digit_tpls:
-            for dy in range(-dy_max, dy_max + 1, step):
-                y0 = r0 + dy
-                if y0 < 0 or y0 + bh > rh:
+        cache_key = (rh, rw, bh, bw)
+        cached_map = _SPEED_SHIFT_CACHE.get(cache_key)
+        if cached_map:
+            seen_shifts = set()
+            for dy, dx in cached_map.values():
+                if (dy == 0 and dx == 0) or (dy, dx) in seen_shifts:
                     continue
-                for dx in range(-dx_max, dx_max + 1, step):
-                    if dy == 0 and dx == 0:
-                        continue
-                    x0 = c0 + dx
-                    if x0 < 0 or x0 + bw > rw:
-                        continue
-                    sc = _ncc(norm_roi[y0:y0 + bh, x0:x0 + bw], tpl)
+                seen_shifts.add((dy, dx))
+                y0 = r0 + dy
+                x0 = c0 + dx
+                if y0 < 0 or y0 + bh > rh or x0 < 0 or x0 + bw > rw:
+                    continue
+                patch = _norm_patch(roi[y0:y0 + bh, x0:x0 + bw])
+                for m_val, tpl in digit_tpls:
+                    sc = _ncc(patch, tpl)
                     if sc > best_corr:
                         best_m, best_corr = m_val, sc
+        if best_corr < _SPEED_FAST_ACCEPT:
+            norm_roi = np.clip((roi.astype(np.float32) - med) * inv_span, 0.0, 1.0)
+            s_m, s_corr, s_dy, s_dx = _search_speed_2d(
+                norm_roi, r0, c0, bh, bw, digit_tpls
+            )
+            if s_m is not None and s_corr > best_corr:
+                best_m, best_corr = s_m, s_corr
+                if s_corr >= CORR_2X_MIN and (s_dy != 0 or s_dx != 0):
+                    if len(_SPEED_SHIFT_CACHE) >= 32 and cache_key not in _SPEED_SHIFT_CACHE:
+                        _SPEED_SHIFT_CACHE.clear()
+                    _SPEED_SHIFT_CACHE.setdefault(cache_key, {})[s_m] = (s_dy, s_dx)
     corr = best_corr if best_m is not None else float('nan')
 
     if best_m is None or best_corr < CORR_2X_MIN:
@@ -1003,6 +1018,98 @@ def _resize_area(src: np.ndarray, h: int, w: int):
 # 数字模板按「当前条带尺寸」缩放一次就存下来：键里带 id()，值里必须回指模板对象
 # 本身（理由同 _GLYPH_TPL_CACHE：ndarray 不可哈希，id 会被回收复用）。
 _TPL_SHAPE_CACHE = {}
+
+# 倍速数字偏移快路径的高置信接受阈值：防止 1X/2X 首次切换时沿用旧偏移误命中低分而跳过 2D 搜索。
+_SPEED_FAST_ACCEPT = CORR_2X_MIN + 0.12
+# 按 (rh, rw, bh, bw) 缓存各倍速最近一次高分匹配的 (dy, dx)，上限 32 组。
+_SPEED_SHIFT_CACHE: dict[tuple[int, int, int, int], dict[float, tuple[int, int]]] = {}
+
+
+def clear_speed_shift_cache() -> None:
+    """清空倍速数字偏移缓存（供测试隔离或重置状态使用）。"""
+    _SPEED_SHIFT_CACHE.clear()
+
+
+def _search_speed_2d(norm_roi: np.ndarray, r0: int, c0: int,
+                     bh: int, bw: int, digit_tpls) -> tuple:
+    """粗到细向量化 2D 平移搜索，返回 (best_m, best_corr, best_dy, best_dx)。"""
+    rh, rw = norm_roi.shape
+    dy_max = max(4, min(10, rh // 14))
+    dx_max = max(6, min(14, rw // 12))
+    step = 2
+    ys = [r0 + dy for dy in range(-dy_max, dy_max + 1, step)
+          if 0 <= r0 + dy and r0 + dy + bh <= rh]
+    xs = [c0 + dx for dx in range(-dx_max, dx_max + 1, step)
+          if 0 <= c0 + dx and c0 + dx + bw <= rw]
+
+    best_m = None
+    best_corr = -2.0
+    best_dy = 0
+    best_dx = 0
+
+    if bh >= 4 and bw >= 4 and ys and xs:
+        r_par = r0 & 1
+        c_par = c0 & 1
+        sub_roi = norm_roi[r_par::2, c_par::2]
+        s_bh = (bh + 1) // 2
+        s_bw = (bw + 1) // 2
+        s_ys = [(y - r_par) // 2 for y in ys
+                if (y - r_par) // 2 + s_bh <= sub_roi.shape[0]]
+        s_xs = [(x - c_par) // 2 for x in xs
+                if (x - c_par) // 2 + s_bw <= sub_roi.shape[1]]
+        if s_ys and s_xs and sub_roi.shape[0] >= s_bh and sub_roi.shape[1] >= s_bw:
+            sw = np.lib.stride_tricks.sliding_window_view(sub_roi, (s_bh, s_bw))
+            patches = sw[np.ix_(s_ys, s_xs)].reshape(-1, s_bh * s_bw)
+            p_c = patches - patches.mean(axis=1, keepdims=True)
+            p_norm = np.sqrt((p_c * p_c).sum(axis=1))
+            n_xs = len(s_xs)
+            n_patches = patches.shape[0]
+            top_n = min(5, n_patches)
+            for m_val, tpl in digit_tpls:
+                sub_t = tpl[::2, ::2]
+                if sub_t.shape != (s_bh, s_bw):
+                    continue
+                tv = sub_t.ravel().astype(np.float32)
+                tv = tv - float(tv.mean())
+                tn = float(np.sqrt((tv * tv).sum()))
+                if tn <= 0.0:
+                    continue
+                den = p_norm * tn
+                scores = np.zeros(n_patches, dtype=np.float32)
+                ok = den > 0
+                scores[ok] = (p_c[ok] @ tv) / den[ok]
+                if top_n < n_patches:
+                    cand_idx = np.argpartition(scores, -top_n)[-top_n:]
+                else:
+                    cand_idx = range(n_patches)
+                for k in cand_idx:
+                    y0 = s_ys[int(k) // n_xs] * 2 + r_par
+                    x0 = s_xs[int(k) % n_xs] * 2 + c_par
+                    if y0 + bh <= rh and x0 + bw <= rw:
+                        sc = _ncc(norm_roi[y0:y0 + bh, x0:x0 + bw], tpl)
+                        if sc > best_corr:
+                            best_m = m_val
+                            best_corr = sc
+                            best_dy = y0 - r0
+                            best_dx = x0 - c0
+            if best_m is not None:
+                return best_m, best_corr, best_dy, best_dx
+
+    # 极小 ROI 或降采样索引为空时的标量兜底
+    for m_val, tpl in digit_tpls:
+        for y0 in ys:
+            dy = y0 - r0
+            for x0 in xs:
+                dx = x0 - c0
+                if dy == 0 and dx == 0:
+                    continue
+                sc = _ncc(norm_roi[y0:y0 + bh, x0:x0 + bw], tpl)
+                if sc > best_corr:
+                    best_m = m_val
+                    best_corr = sc
+                    best_dy = dy
+                    best_dx = dx
+    return best_m, best_corr, best_dy, best_dx
 
 
 def _tpl_for_shape(arr: np.ndarray, h: int, w: int):

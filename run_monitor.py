@@ -30,6 +30,27 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'src'))
 
+
+def _early_watch_game_dispatch(argv=None) -> int | None:
+    """`--watch-game` 极速轻驻留入口：严禁导入 numpy/live/cli/aiohttp，保持 ~12MB 常驻内存。"""
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    if '--watch-game' not in args_list:
+        return None
+    from akframe.paths import data_path
+    from akframe.launcher import run_game_watcher
+
+    settings_path = data_path('cost_rate.json')
+    for i, tok in enumerate(args_list):
+        if tok == '--settings' and i + 1 < len(args_list):
+            settings_path = args_list[i + 1]
+        elif tok.startswith('--settings='):
+            settings_path = tok.split('=', 1)[1]
+    return run_game_watcher(settings_path)
+
+
+if __name__ == '__main__' and '--watch-game' in sys.argv[1:]:
+    sys.exit(_early_watch_game_dispatch())
+
 from akframe.cli import DEFAULT_TEMPLATES, load_templates          # noqa: E402
 from akframe.demo import DEMO_AXIS_TEXT, DEMO_SIZE, DemoMonitor     # noqa: E402
 from akframe.geometry import apply_deltas, layout_for, load_calibration  # noqa: E402
@@ -72,6 +93,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--csv', default=None, help='把逐帧读数记录到这个 CSV')
     p.add_argument('--list', action='store_true', help='列出可见窗口后退出')
     p.add_argument('--no-ui', action='store_true', help='不开图形界面，控制台打印')
+    p.add_argument('--ui', choices=('studio', 'tk', 'browser', 'headless'), default='studio',
+                   help='前端形态：studio = PRTS 工业桌面端（默认）；tk = 经典 Tk 面板；'
+                        'browser = 在默认浏览器打开；headless = 仅启动本地 Web 服务不弹窗')
+    p.add_argument('--port', type=int, default=0,
+                   help='Studio 本地服务端口（0 = 自动分配空闲端口）')
+    p.add_argument('--watch-game', action='store_true',
+                   help='仅运行后台游戏启动监听进程（内存占用极低，检测到游戏启动后自动拉起 AFC）')
+    p.add_argument('--from-watch', action='store_true',
+                   help='内部标记：由游戏启动监听自动拉起')
+    p.add_argument('--watch-exe', default=None,
+                   help='内部标记：触发自动拉起的游戏或模拟器 exe 名称')
     p.add_argument('--duration', type=float, default=0.0, help='运行多少秒后自动退出（0=不限）')
     p.add_argument('--timeline', default=None,
                    help='打轴器：启动时直接导入的 md 轴文件（界面里也能用「导入轴…」换）')
@@ -235,6 +267,10 @@ def _fmt_time(seconds: float) -> str:
 
 
 def main(argv=None) -> int:
+    early = _early_watch_game_dispatch(argv)
+    if early is not None:
+        return early
+
     args = build_parser().parse_args(argv)
     dpi = enable_dpi_awareness()          # 必须在建窗口/抓屏之前
 
@@ -243,6 +279,11 @@ def main(argv=None) -> int:
             print(w)
         return 0
 
+    watch_exe = str(getattr(args, 'watch_exe', None) or '').strip() or None
+    watch_exe_lower = os.path.basename(watch_exe).lower() if watch_exe else ''
+    if watch_exe_lower == 'arknights.exe':
+        args.exe = watch_exe
+
     cost_rate, why = resolve_cost_rate(args)
     if why:
         print(why)
@@ -250,46 +291,108 @@ def main(argv=None) -> int:
 
     negative = resolve_negative(args)
 
-    mon = (build_demo(args, cost_rate) if args.demo_axis
-           else build_monitor(args, cost_rate, negative))
-    if args.demo_axis:
-        print('演示模式：没有游戏输入，帧号由合成的费用条推出来（刻度表预览 / 调界面用）')
-        print('假世界  : %s' % mon.describe())
-        print('ROI     : bar=%s (scale=%.4f，条槽真实宽 %.2f px)'
-              % (mon.layout.bar, mon.layout.scale, mon.layout.bar_width_f))
-    elif mon.window is None:
-        print('找不到窗口（进程名 %s）。用 --list 看看有哪些窗口，或加 --pid。' % args.exe)
-    else:
-        print('目标窗口: %s' % mon.window)
-        print('ROI     : bar=%s pause=%s speed=%s (scale=%.4f)'
-              % (mon.layout.bar, mon.layout.pause, mon.layout.speed, mon.layout.scale))
-        print('条槽真实宽: %.2f px，UI 缩放 %.2f' % (mon.layout.bar_width_f, mon.ui_scaler))
-    fpc = mon.counter.frames_per_cost if mon.counter else DEFAULT_FRAMES_PER_COST
-    print('回费速率: %s%s' % (
-        format_frames_per_cost(fpc),
-        '（自动识别已开启，认准后自动切换）' if mon.rate_est is not None else
-        '，改档在界面「回费速率」那行，会写回 %s' % args.settings))
-    print('局内负费: %s（费用条上出现减号时每逻辑帧只攒一半，一费 30 -> 60 帧）'
-          % mon.negative_mode)
-    print('DPI 感知: %s' % dpi)
+    from akframe.launcher import (
+        STUDIO_INSTANCE_MUTEX,
+        acquire_single_instance,
+        launch_executable,
+        list_running_processes,
+    )
+    from akframe.settings import load_launcher_prefs
 
-    if args.no_ui:
-        return run_console(mon, args.duration)
+    instance_guard = None
+    ui_mode = getattr(args, 'ui', 'studio')
+    if not args.no_ui and ui_mode == 'studio' and not args.demo_axis:
+        instance_guard = acquire_single_instance(STUDIO_INSTANCE_MUTEX)
+        if instance_guard is None and args.from_watch:
+            return 0
 
-    from akframe.ui import MonitorApp
-    # 演示模式默认塞一份内置轴（除非用户明确给了 --timeline 文件）：刻度表要有轴才画得满，
-    # 轴不来自文件也不影响，面板输入框里能直接改、能点「应用到提词器」重解析。
-    text = DEMO_AXIS_TEXT if (args.demo_axis and not args.timeline) else None
-    app = MonitorApp(mon, calib_path=args.calib, settings_path=args.settings,
-                     timeline_path=args.timeline, timeline_text=text)
-    # 不自动 start（2026-10-11）：面板起来是待命态，主按钮写「开始」，
-    # 点一下才起采样线程（再点变「暂停」，清零把它拉回「开始」）。
-    # 以前这里直接 start()，结果「开始」那个态从来没出现过。
-    # 见 ui.MonitorApp._counting_started 上面那段注释。
-    if args.duration:
-        app.root.after(int(args.duration * 1000), app.quit)
-    app.run()
-    return 0
+    try:
+        if not args.from_watch and not args.demo_axis and not args.no_ui:
+            lprefs = load_launcher_prefs(args.settings)
+            if lprefs.get('launch_game_on_start'):
+                from akframe.launcher import discover_games
+                from akframe.log import get_logger
+                l_log = get_logger('akframe.launcher')
+                default_game = str(lprefs.get('default_game_path') or '').strip()
+                if not default_game or not os.path.isfile(default_game):
+                    found_games = discover_games(custom_games=lprefs.get('custom_games') or [])
+                    valid = next((g for g in found_games if g.get('exists')), None)
+                    default_game = valid['exe_path'] if valid else ''
+                if default_game and os.path.isfile(default_game):
+                    target_exe = os.path.basename(default_game).lower()
+                    running = any(
+                        str(p.get('exe_lower') or '').lower() == target_exe
+                        for p in list_running_processes()
+                    )
+                    if not running:
+                        ok_l, msg_l = launch_executable(default_game)
+                        l_log.info('联动启动默认游戏 (%s): ok=%s %s', default_game, ok_l, msg_l)
+                        print(f'联动启动游戏: {msg_l}' + ('' if ok_l else '（忽略继续启动计数器）'))
+                    else:
+                        l_log.info('联动启动跳过：%s 已在运行', target_exe)
+                else:
+                    l_log.warning('联动启动跳过：未找到可用的默认游戏路径')
+
+        mon = (build_demo(args, cost_rate) if args.demo_axis
+               else build_monitor(args, cost_rate, negative))
+        if args.demo_axis:
+            print('演示模式：没有游戏输入，帧号由合成的费用条推出来（刻度表预览 / 调界面用）')
+            print('假世界  : %s' % mon.describe())
+            print('ROI     : bar=%s (scale=%.4f，条槽真实宽 %.2f px)'
+                  % (mon.layout.bar, mon.layout.scale, mon.layout.bar_width_f))
+        elif mon.window is None:
+            print('找不到窗口（进程名 %s）。用 --list 看看有哪些窗口，或加 --pid。' % args.exe)
+        else:
+            print('目标窗口: %s' % mon.window)
+            print('ROI     : bar=%s pause=%s speed=%s (scale=%.4f)'
+                  % (mon.layout.bar, mon.layout.pause, mon.layout.speed, mon.layout.scale))
+            print('条槽真实宽: %.2f px，UI 缩放 %.2f' % (mon.layout.bar_width_f, mon.ui_scaler))
+        fpc = mon.counter.frames_per_cost if mon.counter else DEFAULT_FRAMES_PER_COST
+        print('回费速率: %s%s' % (
+            format_frames_per_cost(fpc),
+            '（自动识别已开启，认准后自动切换）' if mon.rate_est is not None else
+            '，改档在界面「回费速率」那行，会写回 %s' % args.settings))
+        print('局内负费: %s（费用条上出现减号时每逻辑帧只攒一半，一费 30 -> 60 帧）'
+              % mon.negative_mode)
+        print('DPI 感知: %s' % dpi)
+
+        if args.no_ui:
+            return run_console(mon, args.duration)
+
+        text = DEMO_AXIS_TEXT if (args.demo_axis and not args.timeline) else None
+        if ui_mode != 'tk':
+            try:
+                from akframe.web import StudioApp
+            except ImportError as exc:
+                print(f'Studio 前端依赖未就绪（{exc}），自动回退到经典 Tk 面板（可运行 --ui tk）',
+                      file=sys.stderr)
+                ui_mode = 'tk'
+
+        if ui_mode == 'tk':
+            from akframe.ui import MonitorApp
+            app = MonitorApp(mon, calib_path=args.calib, settings_path=args.settings,
+                             timeline_path=args.timeline, timeline_text=text)
+            if args.duration:
+                app.root.after(int(args.duration * 1000), app.quit)
+            app.run()
+            return 0
+
+        open_mode = {'studio': 'app', 'browser': 'browser', 'headless': 'none'}[ui_mode]
+        app = StudioApp(
+            mon,
+            calib_path=args.calib,
+            settings_path=args.settings,
+            timeline_path=args.timeline,
+            timeline_text=text,
+            port=args.port,
+            open_mode=open_mode,
+            duration=args.duration,
+            watch_exe=watch_exe,
+        )
+        return app.run()
+    finally:
+        if instance_guard is not None:
+            instance_guard.close()
 
 
 if __name__ == '__main__':

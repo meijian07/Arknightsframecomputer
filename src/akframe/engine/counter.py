@@ -32,6 +32,9 @@ SNAP_CARRY_MIN_FRAC = 0.88
 # 先给 40ms 延迟渲染观察窗，若期间出现 >=2px 费用条跳变则走正常起锚/校准；
 # 若仍停在头帧死区（EMPTY / fill<2）或合法同宽平段，则将非子弹时间短步进落定到 1 逻辑帧。
 DEADZONE_SETTLE_S = 0.040
+# 满费态（无费用条像素锚点）非子弹时间单步落定的最短挂钟增量（逻辑帧，≈18ms）：
+# 过滤极短空按/抖动毛刺，仅落定真实 1 帧单步（单次最多补齐 <=0.45f，杜绝 floor 滞后秒表 1 帧）。
+MAX_SHORT_STEP_MIN_F = 0.55
 
 
 class ClockFirstCounter:
@@ -311,7 +314,11 @@ class ClockFirstCounter:
             and abs(bar.fill - self._burst_start_fill) <= 1
             and self.calibrator.is_plateau_frame(bar.fill, neg)
         )
-        if not (in_deadzone or in_plateau):
+        in_max = (
+            bar.state in ('MAX', 'MAX_FADE')
+            and self._burst_clock_df >= MAX_SHORT_STEP_MIN_F
+        )
+        if not (in_deadzone or in_plateau or in_max):
             return 0
         need = 1.0 - self.clock.frac
         if not (1e-6 < need <= 1.0):
@@ -599,6 +606,7 @@ class ClockFirstCounter:
                                   and not self._burst_post_checked
                                   and clean and self._post_pause_s >= DEADZONE_SETTLE_S
                                   and (self._is_deadzone_bar(bar)
+                                       or bar.state in ('MAX', 'MAX_FADE')
                                        or (self._burst_start_state == 'TRACK'
                                            and self._burst_start_fill is not None
                                            and bar.state == 'TRACK'
@@ -774,7 +782,7 @@ class ClockFirstCounter:
             rising_edge = not self._was_running
             pre_settle = 0
             if rising_edge and self._in_post_pause and not self._burst_post_checked:
-                if self._is_deadzone_bar(bar):
+                if self._is_deadzone_bar(bar) or bar.state in ('MAX', 'MAX_FADE'):
                     pre_settle = self._settle_unobservable_short_step(bar, neg)
             self._was_running = True
             self._in_post_pause = False

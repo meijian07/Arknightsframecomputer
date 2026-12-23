@@ -1180,6 +1180,241 @@ class TestClockFirstEngine(unittest.TestCase):
         self.assertEqual(res2.elapsed, 120)
         self.assertAlmostEqual(res2.elapsed_f, 120.44, places=3)
 
+    def test_read_speed_shifted_cache_and_switch_1x_2x(self):
+        """验证偏移倍速数字的粗到细向量化 2D 搜索、1X/2X 切换无缓存误判以及稳态缓存加速。"""
+        import time
+        from akframe.cli import load_templates
+        from akframe.features import (
+            _SPEED_SHIFT_CACHE,
+            _tpl_for_shape,
+            clear_speed_shift_cache,
+            read_speed,
+        )
+        from akframe.geometry import SPEED_DIGIT_BAND, SPEED_DIGIT_COLS, layout_for
+
+        tpl_dir = ROOT / 'templates'
+        if not tpl_dir.is_dir():
+            self.skipTest('缺少 templates/ 目录')
+        templates = load_templates(str(tpl_dir))
+        tpl_map = {val: arr for val, _name, arr in templates if val > 0}
+        if 1.0 not in tpl_map or 2.0 not in tpl_map:
+            self.skipTest('缺少 1X / 2X 数字模板')
+
+        lay = layout_for(2560, 1483, 0.0)
+        r0, r1 = lay.speed.band_rows(*SPEED_DIGIT_BAND)
+        c0, c1 = lay.speed.cols_range(*SPEED_DIGIT_COLS)
+        bh, bw = r1 - r0 + 1, c1 - c0 + 1
+        rh, rw = lay.speed.h, lay.speed.w
+
+        def make_shifted_roi(m_val: float, dy: int, dx: int, pad_top: int = 0) -> np.ndarray:
+            roi = np.full((rh, rw), 40, dtype=np.uint8)
+            tpl = _tpl_for_shape(tpl_map[m_val], bh, bw)
+            patch = np.clip(40.0 + tpl * 215.0, 0, 255).astype(np.uint8)
+            y0 = r0 + dy + pad_top
+            x0 = c0 + dx
+            roi[y0:y0 + bh, x0:x0 + bw] = patch
+            return roi
+
+        clear_speed_shift_cache()
+        try:
+            roi_1x = make_shifted_roi(1.0, dy=-2, dx=10)
+            roi_2x = make_shifted_roi(2.0, dy=-4, dx=-6)
+
+            # 1) 首次冷搜 1X（偶/奇坐标均可）
+            res1 = read_speed(roi_1x, lay, templates)
+            self.assertTrue(res1.has_digit)
+            self.assertEqual(res1.m, 1.0)
+            self.assertGreater(res1.corr_2x, 0.90)
+            self.assertIn((rh, rw, bh, bw), _SPEED_SHIFT_CACHE)
+
+            # 2) 稳态命中缓存快路径显著低于 2ms
+            t0 = time.perf_counter()
+            for _ in range(10):
+                res_hit = read_speed(roi_1x, lay, templates)
+                self.assertEqual(res_hit.m, 1.0)
+            avg_ms = (time.perf_counter() - t0) * 1000.0 / 10.0
+            self.assertLess(avg_ms, 2.0, f'缓存快路径平均耗时过长: {avg_ms:.3f}ms')
+
+            # 3) 切换 1X -> 2X -> 1X 不发生旧偏移误判
+            res2 = read_speed(roi_2x, lay, templates)
+            self.assertTrue(res2.has_digit)
+            self.assertEqual(res2.m, 2.0)
+            self.assertGreater(res2.corr_2x, 0.90)
+
+            res1_again = read_speed(roi_1x, lay, templates)
+            self.assertTrue(res1_again.has_digit)
+            self.assertEqual(res1_again.m, 1.0)
+
+            # 4) 验证奇偏移 (dy=-3, dx=9) 仍能被偶/奇对齐搜索准确捕获
+            roi_1x_odd = make_shifted_roi(1.0, dy=-3, dx=9)
+            res_odd = read_speed(roi_1x_odd, lay, templates)
+            self.assertTrue(res_odd.has_digit)
+            self.assertEqual(res_odd.m, 1.0)
+            self.assertGreater(res_odd.corr_2x, 0.70)
+        finally:
+            clear_speed_shift_cache()
+
+    def test_live_monitor_skips_snap_bar_left_during_max(self):
+        """LiveMonitor 在满费态（MAX）下应跳过无效的 snap_bar_left，切回 TRACK 后恢复吸附。"""
+        from unittest.mock import patch
+        from akframe.geometry import layout_for
+        from akframe.live import LiveMonitor, LiveUpdate
+        from akframe.win32 import WindowInfo
+
+        lay = layout_for(2560, 1483, 0.0)
+        mon = LiveMonitor(lay, rate=120.0)
+        mon.window = WindowInfo(1, 1, 'Arknights.exe', 'Arknights', (0, 0, 2560, 1483), False)
+        mon._snap_pending = True
+        mon._snap_try = 0
+
+        class _FakeGrabber:
+            def grab_rois(self, x, y, w, h, rel_rects, *, bgra=True):
+                return [np.full((rh, rw, 4), 146, dtype=np.uint8) for _rx, _ry, rw, rh in rel_rects]
+
+            def close(self):
+                pass
+
+        mon._grabber = _FakeGrabber()
+        max_res = mon.counter.step(
+            0, 0.0, _bar(0, 'MAX', bar_w=lay.bar.w), _pause(False), _speed(1.0)
+        )
+        mon.latest = LiveUpdate(0.0, max_res, None, None, None, 0.0, '', True)
+
+        snap_calls = []
+
+        def _fake_snap(layout, win, tries=1):
+            snap_calls.append(tries)
+            return layout, ''
+
+        with patch.object(mon, 'snap_bar_left', side_effect=_fake_snap), \
+             patch('akframe.live.client_rect', return_value=(0, 0, 2560, 1483)), \
+             patch('akframe.live.is_minimized', return_value=False):
+            # 1) MAX 态连续跑 20 拍：不得调用 snap_bar_left
+            with patch('akframe.live.read_bar', return_value=_bar(0, 'MAX', bar_w=lay.bar.w)), \
+                 patch('akframe.live.read_pause', return_value=_pause(False)), \
+                 patch('akframe.live.read_speed', return_value=_speed(1.0)), \
+                 patch('akframe.live.read_sign', return_value=SignReading(False, 0, 0, 28)):
+                for _ in range(20):
+                    mon._sample()
+            self.assertEqual(len(snap_calls), 0, '满费 MAX 态不应调用 snap_bar_left')
+
+            # 2) 切回 TRACK 后跑 10 拍：应按 SNAP_EVERY(8) 正常触发吸附
+            with patch('akframe.live.read_bar', return_value=_bar(60, 'TRACK', bar_w=lay.bar.w)), \
+                 patch('akframe.live.read_pause', return_value=_pause(False)), \
+                 patch('akframe.live.read_speed', return_value=_speed(1.0)), \
+                 patch('akframe.live.read_sign', return_value=SignReading(False, 0, 0, 28)):
+                for _ in range(10):
+                    mon._sample()
+            self.assertGreaterEqual(len(snap_calls), 1, '回到 TRACK 态后应恢复 snap_bar_left 吸附')
+
+    def test_max_cost_28_pulses_single_frame_stepping_at_100hz(self):
+        """复现满费录屏 28 个解暂停脉冲（含 1X 单帧步进与 0.2X 子弹时间）在 100Hz 采样下计数落在 [19, 20]。"""
+        bar_w = 216
+        bar_wf = 216.0
+        dt_vid = 1001.0 / 60000.0
+        pulses = [
+            (279, 280), (335, 336), (385, 386),
+            (600, 601), (640, 641), (680, 681), (730, 730), (769, 769),
+            (802, 803), (842, 843), (877, 878), (914, 916),
+            (1018, 1019), (1074, 1075), (1119, 1119), (1160, 1161),
+            (1201, 1202), (1245, 1246), (1283, 1284), (1325, 1325),
+            (1364, 1365), (1406, 1407), (1447, 1448), (1486, 1487),
+            (1525, 1526), (1569, 1570), (1611, 1612), (1680, 1681),
+        ]
+        v_run = [False] * 1909
+        for a, b in pulses:
+            for k in range(a, b + 1):
+                v_run[k] = True
+        v_bul = [520 <= k < 980 for k in range(1909)]
+
+        c = ClockFirstCounter(
+            bar_w=bar_w, fps=100.0, bar_width_frac=bar_wf,
+            visible_w=bar_w, frames_per_cost=120.0,
+        )
+        t = 0.0
+        end_t = 1908 * dt_vid
+        step_i = 0
+        br_max = _bar(0, 'MAX', bar_w=bar_w)
+        while t < end_t:
+            vf = min(1908, int(t / dt_vid))
+            run = v_run[vf]
+            bul = v_bul[vf]
+            sr = _speed(float('nan'), bullet=True, has_digit=False) if bul else _speed(1.0)
+            res = c.step(step_i, t, br_max, _pause(run), sr)
+            t += 0.010  # 100Hz 稳态采样（抓屏 ~9.8ms + 优化后特征 ~0.2ms）
+            step_i += 1
+
+        self.assertGreaterEqual(res.elapsed, 19, f'100Hz 满费 28 脉冲计数偏低: {res.elapsed} ({res.elapsed_f:.3f})')
+        self.assertLessEqual(res.elapsed, 20, f'100Hz 满费 28 脉冲计数偏高: {res.elapsed} ({res.elapsed_f:.3f})')
+
+    def test_max_cost_30_single_frame_steps_no_one_frame_floor_lag(self):
+        """满费下即使运行态采样略慢于暂停态（Tp=9.5/Tr=11.5 或 Tp=10.0/Tr=12.5），30 次单帧步进仍精确得 30。"""
+        bar_w = 216
+        br_max = _bar(0, 'MAX', bar_w=bar_w)
+        for Tp_ms, Tr_ms in ((9.5, 11.5), (10.0, 12.5)):
+            with self.subTest(Tp=Tp_ms, Tr=Tr_ms):
+                events = []
+                cur = 0.200
+                for _ in range(30):
+                    events.append((cur, cur + 1.0 / 30.0))
+                    cur += 1.0 / 30.0 + 0.180
+                end_t = cur + 0.200
+
+                c = ClockFirstCounter(
+                    bar_w=bar_w, fps=100.0, bar_width_frac=216.0,
+                    visible_w=bar_w, frames_per_cost=120.0,
+                )
+                t = 0.0
+                i = 0
+                ev_idx = 0
+                while t < end_t:
+                    while ev_idx < len(events) and t >= events[ev_idx][1]:
+                        ev_idx += 1
+                    run = ev_idx < len(events) and events[ev_idx][0] <= t < events[ev_idx][1]
+                    res = c.step(i, t, br_max, _pause(run), _speed(1.0))
+                    t += (Tr_ms if run else Tp_ms) / 1000.0
+                    i += 1
+                self.assertEqual(res.elapsed, 30, f'期望 30，实得 {res.elapsed} ({res.elapsed_f:.3f})')
+                self.assertGreaterEqual(res.elapsed_f, 30.0)
+                self.assertLessEqual(res.elapsed_f, 30.3)
+
+    def test_max_cost_micro_tap_and_bullet_not_settled(self):
+        """满费下极短空按（10ms ≈ 0.30f < 0.55f）与 0.2X 子弹时间短步进均不得被误落定进位成 1。"""
+        bar_w = 216
+        br_max = _bar(0, 'MAX', bar_w=bar_w)
+
+        # 1) 1X 10ms 极短空按（0.30f）
+        c1 = ClockFirstCounter(bar_w=bar_w, fps=100.0, bar_width_frac=216.0,
+                               visible_w=bar_w, frames_per_cost=120.0)
+        t = 0.0
+        idx = 0
+        for _ in range(5):
+            c1.step(idx, t, br_max, _pause(False), _speed(1.0))
+            idx += 1; t += 0.010
+        c1.step(idx, t, br_max, _pause(True), _speed(1.0))
+        idx += 1; t += 0.010
+        for _ in range(10):
+            res1 = c1.step(idx, t, br_max, _pause(False), _speed(1.0))
+            idx += 1; t += 0.010
+        self.assertEqual(res1.elapsed, 0, f'满费 10ms 极短空按不应进位为 1，实得 {res1.elapsed} ({res1.elapsed_f:.3f})')
+
+        # 2) 0.2X 子弹时间 100ms（0.60f >= 0.55f 但处于子弹时间，仍不得落定为 1）
+        c2 = ClockFirstCounter(bar_w=bar_w, fps=100.0, bar_width_frac=216.0,
+                               visible_w=bar_w, frames_per_cost=120.0)
+        sr_bul = _speed(float('nan'), bullet=True, has_digit=False)
+        t = 0.0
+        idx = 0
+        for _ in range(5):
+            c2.step(idx, t, br_max, _pause(False), sr_bul)
+            idx += 1; t += 0.010
+        for _ in range(10):
+            c2.step(idx, t, br_max, _pause(True), sr_bul)
+            idx += 1; t += 0.010
+        for _ in range(10):
+            res2 = c2.step(idx, t, br_max, _pause(False), sr_bul)
+            idx += 1; t += 0.010
+        self.assertEqual(res2.elapsed, 0, f'满费子弹时间短步进不应被误落定为 1，实得 {res2.elapsed} ({res2.elapsed_f:.3f})')
+
 
 if __name__ == '__main__':
     unittest.main()

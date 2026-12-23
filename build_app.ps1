@@ -92,7 +92,7 @@ if (-not (Test-Path -LiteralPath $vpy)) {
     Write-Host "虚拟环境  : 已有 $venv（想重建就删掉这个目录）" -ForegroundColor Cyan
 }
 
-Write-Host '装依赖    : numpy + pillow + pyinstaller（第一次要下几十 MB，慢是正常的）' -ForegroundColor Cyan
+Write-Host '装依赖    : numpy + pillow + aiohttp + pyinstaller（第一次要下几十 MB，慢是正常的）' -ForegroundColor Cyan
 
 # pip 源：官方源在有些网络上只有几十 kB/s，装不上就自动换清华镜像再试
 $sources = @()
@@ -102,13 +102,12 @@ $ok = $false
 foreach ($src in $sources) {
     $extra = @()
     if ($src -ne '') { $extra = @('-i', $src); Write-Host "  源: $src" -ForegroundColor DarkGray }
-    # pillow 是界面用的（ui.py 里 PIL.Image / ImageTk 预览 ROI）。漏了它 exe 能编出来，
-    # 但一双击就 ModuleNotFoundError: No module named 'PIL'。
-    & $vpy -m pip install --upgrade pip numpy pillow pyinstaller @extra
+    # pillow 是界面与预览用的，aiohttp 是 PRTS Studio 默认前端本地服务依赖
+    & $vpy -m pip install --upgrade pip numpy pillow aiohttp pyinstaller @extra
     if ($LASTEXITCODE -eq 0) { $ok = $true; break }
     Write-Host '  这一档没装上，换下一个源重试……' -ForegroundColor Yellow
 }
-if (-not $ok) { throw '安装 numpy / pillow / pyinstaller 失败（换个源试试：-Index <镜像地址>）' }
+if (-not $ok) { throw '安装 numpy / pillow / aiohttp / pyinstaller 失败（换个源试试：-Index <镜像地址>）' }
 
 # ---- 3. 打包 -----------------------------------------------------------------
 Write-Host '打包中    : PyInstaller（大约 1~3 分钟）' -ForegroundColor Cyan
@@ -126,6 +125,12 @@ if ($LASTEXITCODE -ne 0) { throw 'PyInstaller 打包失败，看上面的报错'
 $outdir = Join-Path $PSScriptRoot 'dist\AFC'
 $exe = Join-Path $outdir 'AFC.exe'
 if (-not (Test-Path -LiteralPath $exe)) { throw "打包结束了但没找到 exe：$exe" }
+$exampleSrc = Join-Path $PSScriptRoot 'maps\example.md'
+$exampleDst = Join-Path $outdir 'maps\example.md'
+if ((Test-Path -LiteralPath $exampleSrc) -and (-not (Test-Path -LiteralPath $exampleDst))) {
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $exampleDst) | Out-Null
+    Copy-Item -LiteralPath $exampleSrc -Destination $exampleDst
+}
 $bytes = (Get-ChildItem -LiteralPath $outdir -Recurse -File | Measure-Object -Property Length -Sum).Sum
 Write-Host ''
 Write-Host '打包完成 ✅' -ForegroundColor Green

@@ -46,10 +46,11 @@
 | **计数引擎层** | `src/akframe/engine/`（及兼容壳 `state.py`） | `BattleGate`、`ClockIntegrator`、`BarCalibrator`、`Counter`、`fp24.py`、`synthesis.py` |
 | **几何与校准** | `src/akframe/geometry.py`, `calib.py`, `align.py` | ROI 几何、分辨率表、手动校准叠加 |
 | **采集与窗口** | `src/akframe/live.py`, `window.py`, `win32.py` | BitBlt ROI 抓取、实时采样线程（带 `RLock`）、Win32 封装 |
-| **界面与打轴器** | `src/akframe/ui.py`, `timeline.py`, `scale.py`, `scale_render.py` | Tkinter 主面板与打轴器（阶段 3 计划拆分重构） |
+| **界面与打轴器** | `src/akframe/web/`（及经典 Tk `ui.py`、`timeline_store.py`、`timeline_editor.py`、`scale.py`） | PRTS Studio 无边框主面板 + 双独立二级窗（轴库编辑器 / 设置与校准），默认 `--ui studio` |
+| **自动检索与启动** | `src/akframe/launcher.py` | 纯标准库游戏路径四级自动检索（PC 端 + 主流模拟器）、当前用户计划任务 `AFC_GameAutoStart` 与轻驻留监听 `--watch-game` |
 | **离线录像（冻结）** | `src/akframe/video.py`, `capture.py`, `cli.py` | 维持现状，不再作为主开发方向 |
 | **黄金验证工具** | `tools/extract_golden.py`, `tools/eval_golden.py` | 实机短录屏 ROI 切片提取与逐帧误差评测 |
-| **真实像素回归** | `tests/test_real_golden.py`, `tests/fixtures/real_clips/` | 5 段轻量级真实微片段（CI 必跑）+ 本地全量 10 段双模式回归 |
+| **真实像素回归** | `tests/test_real_golden.py`, `tests/fixtures/real_clips/`, `tests/test_studio_web.py`, `tests/test_launcher.py` | 5 段真实微片段 + Studio Web/API + 启动器检索与计划任务 Mock 单测 |
 
 ---
 

@@ -435,16 +435,21 @@ class LiveMonitor:
             self.set_layout(self.build_layout(w, h))
             self._snap_pending = True
         if self._snap_pending:
-            self._snap_try += 1
-            if self._snap_try >= SNAP_EVERY:
-                self._snap_try = 0
-                # 在线采样路径单拍只试 1 帧，避免同步连抓多帧造成 30~50ms 抖动
-                snapped, why = self.snap_bar_left(self.layout, win, tries=1)
-                if why:
-                    self.snap_note = why
-                    self._snap_pending = False
-                if snapped is not self.layout:
-                    self.set_layout(snapped)
+            last_res = self.latest.result if self.latest is not None else None
+            last_bar_state = last_res.bar_state if last_res is not None else ''
+            # 满费态无白条可吸，避免每 8 拍发起一次无效同步 BitBlt 造成 ~9ms 毛刺
+            if last_bar_state not in ('MAX', 'MAX_FADE'):
+                snap_interval = SNAP_EVERY * 4 if last_bar_state == 'EMPTY' else SNAP_EVERY
+                self._snap_try += 1
+                if self._snap_try >= snap_interval:
+                    self._snap_try = 0
+                    # 在线采样路径单拍只试 1 帧，避免同步连抓多帧造成 30~50ms 抖动
+                    snapped, why = self.snap_bar_left(self.layout, win, tries=1)
+                    if why:
+                        self.snap_note = why
+                        self._snap_pending = False
+                    if snapped is not self.layout:
+                        self.set_layout(snapped)
 
         if self._grabber is None:
             self._grabber = ScreenGrabber()

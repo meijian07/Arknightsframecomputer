@@ -1,0 +1,680 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="obsidian" data-view="main">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AFC · 帧数计数器</title>
+  <script>
+    (function () {
+      var p = new URLSearchParams(location.search);
+      var v = (p.get('view') || 'main').toLowerCase();
+      if (v !== 'editor' && v !== 'settings') v = 'main';
+      document.documentElement.setAttribute('data-view', v);
+      var titles = {
+        main: 'AFC · 帧数计数器',
+        editor: 'AFC · 轴库与编辑器',
+        settings: 'AFC · 设置与校准'
+      };
+      document.title = titles[v];
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body data-theme="obsidian">
+  <main id="workspace-main" class="workspace-main">
+
+    <!-- ==================== 主面板（无边框极简常驻，默认 380×206，底部展开提词器） ==================== -->
+    <section id="view-main" class="view-main" aria-label="主计数面板">
+      <!-- 无边框 8 方向缩放热区（仅桌面原生无边框模式激活） -->
+      <div class="win-resize-edge edge-n" data-resize="n"></div>
+      <div class="win-resize-edge edge-s" data-resize="s"></div>
+      <div class="win-resize-edge edge-e" data-resize="e"></div>
+      <div class="win-resize-edge edge-w" data-resize="w"></div>
+      <div class="win-resize-edge edge-ne" data-resize="ne"></div>
+      <div class="win-resize-edge edge-nw" data-resize="nw"></div>
+      <div class="win-resize-edge edge-se" data-resize="se"></div>
+      <div class="win-resize-edge edge-sw" data-resize="sw"></div>
+
+      <header class="main-topbar" id="main-drag-bar">
+        <div class="main-brand" title="拖动此处移动窗口">
+          <span class="brand-mark">AFC</span>
+          <span class="status-led" id="led-source" title="待命"></span>
+        </div>
+        <!-- 面板右上角 5 个符号按钮，严格顺序：对角、齿轮、横线、方框、叉 -->
+        <div class="main-win-entries">
+          <button type="button" class="win-icon-btn" id="btn-toggle-compact" title="精简模式" aria-label="切换精简模式">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M14 2L9.2 6.8M9.2 3.2v3.6h3.6"/>
+              <path d="M2 14l4.8-4.8M6.8 12.8V9.2H3.2"/>
+            </svg>
+          </button>
+          <button type="button" class="win-icon-btn" id="btn-open-settings-win" title="设置与校准" aria-label="设置与校准">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/>
+              <circle cx="12" cy="12" r="3"/>
+            </svg>
+          </button>
+          <button type="button" class="win-icon-btn" id="btn-win-min" title="最小化" aria-label="最小化">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+              <path d="M3 8.5h10"/>
+            </svg>
+          </button>
+          <button type="button" class="win-icon-btn" id="btn-win-max" title="最大化" aria-label="最大化">
+            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round">
+              <rect x="2.5" y="2.5" width="11" height="11" rx="1.4"/>
+            </svg>
+          </button>
+          <button type="button" class="win-icon-btn win-btn-close" id="btn-win-close" title="关闭" aria-label="关闭">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+              <path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/>
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <div class="main-core">
+        <section class="main-hero">
+          <div class="hero-left">
+            <span class="hero-frame num-tab" id="main-frame">0</span>
+          </div>
+          <div class="hero-right">
+            <div class="hero-time num-tab" id="main-time">00:00.00</div>
+            <div class="hero-badges">
+              <span class="hero-speed num-tab" id="main-speed">1X</span>
+              <span class="neg-mark num-tab hidden" id="main-neg" title="负费状态 (−50%)">−50%</span>
+            </div>
+          </div>
+        </section>
+
+        <section class="main-controls">
+          <div class="main-btn-pair">
+            <button type="button" class="btn-primary btn-main icon-ctrl-btn" id="main-btn-start" title="开始" aria-label="开始">
+              <span class="btn-lbl" id="main-start-lbl">开始</span>
+              <span class="btn-ico" id="main-start-ico">
+                <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor">
+                  <path d="M4 2.8v10.4L13 8 4 2.8z"/>
+                </svg>
+              </span>
+            </button>
+            <button type="button" class="btn-secondary btn-reset icon-ctrl-btn" id="main-btn-reset" title="重置" aria-label="重置">
+              <span class="btn-lbl">重置</span>
+              <span class="btn-ico">
+                <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M3 7.8a5 5 0 1 1 1.4 3.6"/>
+                  <path d="M3 4.2v3.6h3.6"/>
+                </svg>
+              </span>
+            </button>
+            <button type="button" class="btn-secondary btn-compact-expand icon-ctrl-btn" id="btn-compact-expand" title="退出精简模式" aria-label="退出精简模式">
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M9.5 6.5L14 2M10.4 2H14v3.6"/>
+                <path d="M6.5 9.5L2 14M5.6 14H2v-3.6"/>
+              </svg>
+            </button>
+          </div>
+          <div class="rate-segment" id="rate-segment" role="group" aria-label="回费效率">
+            <button type="button" class="rate-btn active" data-rate="30" title="正常回费 (30 帧/费)"><span class="rate-main">100%</span><span class="rate-sub">正常</span></button>
+            <button type="button" class="rate-btn" data-rate="40" title="一减费 (40 帧/费)"><span class="rate-main">75%</span><span class="rate-sub">一减费</span></button>
+            <button type="button" class="rate-btn" data-rate="60" title="二减费 (60 帧/费)"><span class="rate-main">50%</span><span class="rate-sub">二减费</span></button>
+            <button type="button" class="rate-btn" data-rate="120" title="三减费 (120 帧/费)"><span class="rate-main">25%</span><span class="rate-sub">三减费</span></button>
+            <button type="button" class="rate-btn" data-rate="auto" title="自动识别回费效率"><span class="rate-main">自动</span><span class="rate-sub">识别</span></button>
+          </div>
+        </section>
+      </div>
+
+      <!-- 3px 纯视觉战术轴总进度光带 -->
+      <div class="cost-rail" aria-hidden="true">
+        <div class="cost-rail-fill" id="main-bar-fill"></div>
+      </div>
+
+      <!-- 提词器区（默认收起，随高度自适应：完整滚动轴 / 前中后3行 / 前后2行 / 后1条） -->
+      <section class="main-ruler-wrap hidden" id="main-ruler-wrap">
+        <div class="main-ruler-head">
+          <select id="sel-quick-timeline" class="timeline-select" aria-label="选择战术轴"></select>
+          <span class="ruler-progress num-tab" id="txt-queue-progress">0/0</span>
+          <div class="prompter-head-actions">
+            <button type="button" class="text-tool-btn" id="btn-prompter-split" title="记录当前帧打点">打点</button>
+            <button type="button" class="text-tool-btn split-toggle-btn" id="btn-prompter-splits-toggle" title="查看/保存打点记录">
+              <span>记录</span>
+              <span class="split-badge num-tab hidden" id="badge-split-count">0</span>
+            </button>
+            <button type="button" class="text-tool-btn" id="btn-open-editor-win" title="打开轴库与编辑器">轴库</button>
+          </div>
+        </div>
+
+        <!-- 打点记录抽屉（默认折叠） -->
+        <div class="prompter-splits-drawer hidden" id="prompter-splits-drawer">
+          <div class="splits-drawer-head">
+            <span class="num-tab" id="txt-splits-summary">#0</span>
+            <div class="splits-drawer-actions">
+              <button type="button" class="text-tool-btn btn-mini-text" id="btn-splits-save" title="保存打点到轴库" disabled>保存</button>
+              <button type="button" class="text-tool-btn btn-mini-text" id="btn-splits-clear" title="清空打点记录" disabled>清空</button>
+              <button type="button" class="text-tool-btn btn-mini-text" id="btn-splits-close" title="收起打点列表">收起</button>
+            </div>
+          </div>
+          <div class="splits-drawer-list" id="prompter-splits-list"></div>
+        </div>
+
+        <div class="ruler-canvas-host" id="ruler-host" data-tier="ruler">
+          <canvas id="ruler-canvas"></canvas>
+          <div class="prompter-rows hidden" id="prompter-rows"></div>
+          <div class="ruler-empty hidden" id="ruler-empty">
+            <span class="muted-line">未载入战术轴</span>
+            <button type="button" class="btn-secondary text-tool-btn" id="btn-empty-open-editor" title="打开轴库编写">
+              <span class="btn-lbl">打开轴库</span>
+              <span class="btn-ico">
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                  <path d="M8 3v10M3 8h10"/>
+                </svg>
+              </span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 底部「横线 + 倒三角」展开/收起提词器按钮（展开时始终贴在计轴器底部） -->
+      <button type="button" class="prompter-toggle-bar" id="btn-toggle-prompter" title="展开提词器" aria-label="展开提词器" aria-expanded="false">
+        <svg viewBox="0 0 36 14" width="36" height="14" fill="currentColor">
+          <rect x="4" y="2" width="28" height="2" rx="1"/>
+          <path class="prompter-tri" d="M13 6.5h10L18 12.2 13 6.5z"/>
+        </svg>
+      </button>
+    </section>
+
+    <!-- ==================== 二级窗 A：轴库与编辑器（1140×720） ==================== -->
+    <section id="view-editor" class="view-child" aria-label="轴库与编辑器">
+      <div class="editor-shell">
+        <aside class="lib-sidebar">
+          <div class="lib-head">
+            <span>战术轴库</span>
+            <span class="num-tab" id="txt-lib-count">0 个</span>
+          </div>
+          <div class="lib-search-row">
+            <input type="text" id="inp-lib-search" placeholder="搜索轴名称…" />
+          </div>
+          <div class="lib-toolbar">
+            <button type="button" class="btn-primary btn-xs" id="btn-lib-new">新建</button>
+            <button type="button" class="btn-secondary btn-xs" id="btn-lib-import">导入</button>
+            <button type="button" class="btn-secondary btn-xs" id="btn-lib-export">导出 .md</button>
+            <button type="button" class="btn-secondary btn-xs" id="btn-lib-dup">复制</button>
+            <button type="button" class="btn-secondary btn-xs" id="btn-lib-rename">重命名</button>
+            <button type="button" class="btn-danger btn-xs" id="btn-lib-delete" disabled>删除</button>
+          </div>
+          <div class="lib-select-bar">
+            <label class="chk-label">
+              <input type="checkbox" id="chk-lib-all" />
+              <span>全选当前列表</span>
+            </label>
+            <span class="num-tab" id="txt-lib-selected">已选 0</span>
+          </div>
+          <div class="lib-list" id="lib-list"></div>
+          <input type="file" id="inp-file-import" accept=".md,.txt" class="hidden" />
+        </aside>
+
+        <section class="editor-main">
+          <div class="track-section">
+            <div class="track-head">
+              <div class="track-head-left">
+                <label class="chk-label" title="勾选后游标自动跟随主面板实时计数；取消勾选可自由左右拖动游标查看任意时刻">
+                  <input type="checkbox" id="chk-track-follow" />
+                  <span>跟随实时计数</span>
+                </label>
+                <span class="num-tab track-cursor-readout" id="txt-track-cursor">游标 0f · 00:00.00</span>
+              </div>
+              <div class="track-legend">
+                <span class="lg-item lg-deploy">部署</span>
+                <span class="lg-item lg-skill">技能</span>
+                <span class="lg-item lg-retreat">撤退</span>
+                <span class="lg-item lg-note">备注</span>
+              </div>
+            </div>
+            <div class="track-canvas-host" id="track-host">
+              <canvas id="track-canvas"></canvas>
+            </div>
+          </div>
+
+          <div class="code-toolbar">
+            <span class="editing-file-name" id="txt-editing-name">未选择文件（临时草稿）</span>
+            <div class="code-actions">
+              <button type="button" class="btn-secondary btn-xs" id="btn-insert-cur-frame" title="在当前游标帧位置插入一条备注点">+ 备注</button>
+              <button type="button" class="btn-ghost btn-xs" data-tpl="deploy">+ 部署</button>
+              <button type="button" class="btn-ghost btn-xs" data-tpl="skill">+ 技能</button>
+              <button type="button" class="btn-ghost btn-xs" data-tpl="retreat">+ 撤退</button>
+              <span class="v-sep"></span>
+              <input type="number" id="inp-shift-delta" value="30" step="1" class="shift-input num-tab" title="批量平移帧数" />
+              <button type="button" class="btn-ghost btn-xs" id="btn-shift-apply" title="平移右侧预览中已勾选的轴点；未勾选时平移全部">批量平移</button>
+              <button type="button" class="btn-ghost btn-xs" id="btn-sort-axis" title="按帧号升序排列所有轴点">排序</button>
+              <button type="button" class="btn-ghost btn-xs" id="btn-format-axis">格式化</button>
+              <button type="button" class="btn-ghost btn-xs" id="btn-undo-axis" title="撤销上一步修改 (Ctrl+Z)" disabled>撤销</button>
+              <span class="v-sep"></span>
+              <button type="button" class="btn-ghost btn-xs" id="btn-save-only">保存</button>
+              <button type="button" class="btn-primary btn-xs" id="btn-save-apply">保存并应用</button>
+            </div>
+          </div>
+
+          <div class="code-workspace">
+            <div class="code-editor-pane">
+              <pre class="code-gutter num-tab" id="code-gutter">1</pre>
+              <div class="code-stack">
+                <pre class="code-highlight" id="code-highlight" aria-hidden="true"></pre>
+                <textarea id="txt-axis-editor" spellcheck="false" placeholder="在此输入 Markdown 轴内容，例如：&#10;30 部署 桃金娘 朝右&#10;75 技能 桃金娘&#10;120 部署 银灰 在 A2"></textarea>
+              </div>
+            </div>
+            <aside class="code-preview-pane">
+              <div class="preview-head">
+                <span>实时解析预览</span>
+                <span class="num-tab" id="txt-parse-summary">0 条 · 0 告警</span>
+              </div>
+              <div class="preview-select-bar" title="勾选后点「批量平移」仅平移选中轴点；按住 Shift 点击可连续多选">
+                <label class="chk-label">
+                  <input type="checkbox" id="chk-cue-all" />
+                  <span>全选</span>
+                </label>
+                <div class="preview-select-right">
+                  <span class="num-tab" id="txt-cue-selected">已选 0</span>
+                  <button type="button" class="btn-ghost btn-2xs" id="btn-cue-clear" disabled>清空</button>
+                </div>
+              </div>
+              <div class="warning-drawer hidden" id="editor-warnings"></div>
+              <div class="parsed-cue-list" id="editor-parsed-list"></div>
+            </aside>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <!-- ==================== 二级窗 B：设置与校准（960×660） ==================== -->
+    <section id="view-settings" class="view-child" aria-label="设置与校准">
+      <header class="settings-topbar">
+        <nav class="settings-tabs" aria-label="设置分类">
+          <button type="button" class="tab-btn active" data-stab="calib">校准与来源</button>
+          <button type="button" class="tab-btn" data-stab="appearance">外观与提词</button>
+          <button type="button" class="tab-btn" data-stab="diag">运行诊断</button>
+          <button type="button" class="tab-btn" data-stab="launch">启动与退出</button>
+        </nav>
+        <span class="tab-status num-tab" id="txt-settings-source">未连接输入源</span>
+      </header>
+
+      <!-- Tab 1：校准与来源 -->
+      <div class="settings-body" id="stab-calib">
+        <div class="two-col-grid">
+          <section class="diag-pane">
+            <div class="pane-head">
+              <span>三路 ROI 实时像素监视器</span>
+              <div class="pane-actions">
+                <button type="button" class="btn-secondary btn-xs" id="btn-recalib-now">重新校准</button>
+                <button type="button" class="btn-primary btn-xs" id="btn-open-boxpick">框选与微调 (8× 放大镜)</button>
+              </div>
+            </div>
+            <div class="roi-cards">
+              <div class="roi-item">
+                <div class="roi-item-head">
+                  <span>费用条 ROI</span>
+                  <span class="num-tab" id="roi-bar-meta">--</span>
+                </div>
+                <canvas id="cv-roi-bar" class="roi-canvas"></canvas>
+              </div>
+              <div class="roi-two">
+                <div class="roi-item">
+                  <div class="roi-item-head">
+                    <span>暂停键 ROI</span>
+                    <span class="num-tab" id="roi-pause-meta">--</span>
+                  </div>
+                  <canvas id="cv-roi-pause" class="roi-canvas roi-sq"></canvas>
+                </div>
+                <div class="roi-item">
+                  <div class="roi-item-head">
+                    <span>倍速键 ROI</span>
+                    <span class="num-tab" id="roi-speed-meta">--</span>
+                  </div>
+                  <canvas id="cv-roi-speed" class="roi-canvas roi-sq"></canvas>
+                </div>
+              </div>
+            </div>
+            <div class="launcher-hint muted-line" style="margin-top:12px;">
+              需要精确调整 ROI 位置或宽度时，点击右上角「框选与微调 (8× 放大镜)」，可在放大镜弹窗内直接拖拽画框并进行 1px 像素级微调。
+            </div>
+          </section>
+
+          <section class="diag-pane">
+            <div class="pane-head">
+              <span>识别来源与自定义回费</span>
+              <div class="pane-actions">
+                <button type="button" class="btn-secondary btn-xs" id="btn-src-pc">切回 PC 游戏</button>
+                <button type="button" class="btn-ghost btn-xs" id="btn-refresh-windows">刷新窗口列表</button>
+              </div>
+            </div>
+
+            <div class="pref-row-box">
+              <span>自定义回费（帧/费）</span>
+              <div class="pane-actions">
+                <input type="number" id="inp-custom-rate" min="1" max="300" step="1" value="30" class="shift-input num-tab" />
+                <button type="button" class="btn-secondary btn-xs" id="btn-apply-custom-rate">应用</button>
+              </div>
+            </div>
+
+            <div class="demo-sandbox-bar">
+              <div class="sandbox-row">
+                <label>演示倍速</label>
+                <select id="sel-demo-speed" class="compact-select">
+                  <option value="1">1.0X (30f/s)</option>
+                  <option value="2">2.0X (60f/s)</option>
+                  <option value="4">4.0X (120f/s)</option>
+                </select>
+                <label class="chk-label"><input type="checkbox" id="chk-demo-bullet" /> 子弹时间</label>
+                <label class="chk-label"><input type="checkbox" id="chk-demo-maxed" /> 全程满费</label>
+                <button type="button" class="btn-secondary btn-xs" id="btn-apply-demo">启用演示模式</button>
+              </div>
+            </div>
+
+            <div class="window-list" id="window-list"></div>
+          </section>
+        </div>
+      </div>
+
+      <!-- Tab 2：外观与提词 -->
+      <div class="settings-body hidden" id="stab-appearance">
+        <div class="two-col-grid">
+          <section class="diag-pane">
+            <div class="pane-head"><span>窗口外观与配色主题</span></div>
+            <div class="pref-stack">
+              <div class="pref-card">
+                <div class="pref-title">界面主题</div>
+                <div class="theme-card-row">
+                  <button type="button" class="btn-ghost btn-sm theme-choice active" data-pick-theme="obsidian">暗曜青</button>
+                  <button type="button" class="btn-ghost btn-sm theme-choice" data-pick-theme="rhodes">战术琥珀</button>
+                  <button type="button" class="btn-ghost btn-sm theme-choice" data-pick-theme="arctic">极地亮色</button>
+                  <button type="button" class="btn-ghost btn-sm theme-choice" data-pick-theme="aurora">极光幻境</button>
+                </div>
+              </div>
+
+              <div class="pref-card">
+                <div class="pref-row-between">
+                  <div>
+                    <div class="pref-title">主面板始终置顶</div>
+                    <div class="muted-line">游戏全屏或窗口化时保持计数面板在最前</div>
+                  </div>
+                  <button type="button" class="btn-secondary btn-sm" id="btn-topmost">已置顶</button>
+                </div>
+              </div>
+
+              <div class="pref-card">
+                <div class="pref-row-between">
+                  <div class="pref-title">主面板不透明度</div>
+                  <span class="num-tab" id="txt-opacity-val">96%</span>
+                </div>
+                <input type="range" id="rng-opacity" min="45" max="100" value="96" class="wide-range" />
+              </div>
+            </div>
+          </section>
+
+          <section class="diag-pane">
+            <div class="pane-head"><span>提词标尺与语音预备提示</span></div>
+            <div class="pref-stack">
+              <div class="pref-card">
+                <div class="pref-row-between">
+                  <span class="pref-title">刻度文字大小</span>
+                  <div class="pane-actions">
+                    <button type="button" class="btn-secondary btn-xs" id="btn-font-dec">A-</button>
+                    <span class="num-tab" id="txt-font-size-val">18 px</span>
+                    <button type="button" class="btn-secondary btn-xs" id="btn-font-inc">A+</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="pref-card">
+                <div class="pref-row-between">
+                  <span class="pref-title">标尺视窗跨度</span>
+                  <select id="sel-ruler-span" class="compact-select">
+                    <option value="90">紧凑 90 帧</option>
+                    <option value="150" selected>标准 150 帧</option>
+                    <option value="240">远瞻 240 帧</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="pref-card">
+                <div class="pref-row-between">
+                  <span class="pref-title">操作反应提前量</span>
+                  <select id="sel-lead-frames" class="compact-select">
+                    <option value="0">0 帧（准时提示）</option>
+                    <option value="2">提前 2 帧</option>
+                    <option value="3">提前 3 帧</option>
+                    <option value="5">提前 5 帧</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="pref-card">
+                <div class="pref-row-between">
+                  <span class="pref-title">倒计时语音提示</span>
+                  <div class="pane-actions">
+                    <select id="sel-audio-profile" class="compact-select">
+                      <option value="pulse">柔和脉冲</option>
+                      <option value="tactical">清脆蜂鸣</option>
+                    </select>
+                    <button type="button" class="btn-secondary btn-xs" id="btn-audio-test">试听</button>
+                    <button type="button" class="btn-secondary btn-xs" id="btn-audio-toggle">已关闭</button>
+                  </div>
+                </div>
+                <div class="pref-row-between" style="margin-top:10px;">
+                  <span class="muted-line">提示音量</span>
+                  <span class="num-tab" id="txt-audio-vol">45%</span>
+                </div>
+                <input type="range" id="rng-audio-vol" min="0" max="100" value="45" class="wide-range" />
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+
+      <!-- Tab 3：运行诊断 -->
+      <div class="settings-body hidden" id="stab-diag">
+        <div class="two-col-grid">
+          <section class="diag-pane">
+            <div class="pane-head">
+              <span>实时采集波形与运行状态</span>
+              <span class="num-tab" id="txt-scope-stats">0 Hz · max 0 ms</span>
+            </div>
+            <div class="scope-host">
+              <canvas id="cv-scope"></canvas>
+            </div>
+            <div class="health-grid" style="margin-top:12px;">
+              <div class="health-item"><span>实时采样率</span><strong class="num-tab" id="h-hz">0.0 Hz</strong></div>
+              <div class="health-item"><span>单次抓屏耗时</span><strong class="num-tab" id="h-grab">0.00 ms</strong></div>
+              <div class="health-item"><span>最大采样间隔</span><strong class="num-tab" id="h-gap">0.00 ms</strong></div>
+              <div class="health-item"><span>自动重同步次数</span><strong class="num-tab" id="h-resync">0</strong></div>
+              <div class="health-item"><span>丢失画面累计</span><strong class="num-tab" id="h-unreadable">0.00 s</strong></div>
+              <div class="health-item"><span>已录排错行数</span><strong class="num-tab" id="h-csv-rows">0</strong></div>
+            </div>
+            <div class="error-box hidden" id="box-last-error"></div>
+          </section>
+
+          <section class="diag-pane">
+            <div class="pane-head">
+              <span>排错数据录制（导出为 CSV 调试表格）</span>
+            </div>
+            <div class="csv-explain-card">
+              <div class="pref-title">这是什么功能？</div>
+              <p class="muted-line" style="margin:6px 0 0;">
+                日常使用和打轴<strong>无需开启</strong>。只有当遇到计数不准、漏帧、倍速误判或需要反馈 Bug 时再打开：开启后，后台会把每一拍抓到的费用条宽度、倍速与逻辑帧号按行保存为本地 <code>.csv</code> 表格文件（默认保存在程序目录下的 <code>out/captures/</code>），可直接用 Excel 打开或发给开发者排查问题。
+              </p>
+            </div>
+            <div class="csv-row" style="margin-top:12px;">
+              <div style="min-width:0;flex:1;">
+                <strong>录制开关</strong>
+                <div class="muted-line" id="txt-csv-path" style="word-break:break-all;">当前未开启录制</div>
+              </div>
+              <button type="button" class="btn-primary btn-sm" id="btn-toggle-csv">开启排错录制</button>
+            </div>
+          </section>
+        </div>
+      </div>
+
+      <!-- Tab 4：启动与退出 -->
+      <div class="settings-body hidden" id="stab-launch">
+        <div class="two-col-grid">
+          <section class="diag-pane">
+            <div class="pane-head">
+              <span style="white-space:nowrap;">已识别客户端</span>
+              <div class="pane-actions">
+                <button type="button" class="btn-secondary btn-xs" id="btn-launcher-rescan">重新识别</button>
+                <button type="button" class="btn-ghost btn-xs" id="btn-launcher-add">添加 .exe</button>
+              </div>
+            </div>
+            <div class="game-list" id="launcher-game-list"></div>
+            <div class="launcher-hint muted-line">
+              若未识别到客户端，可先手动启动一次游戏或模拟器后再点「重新识别」，或点击「添加 .exe」手动指定主程序路径。勾选左侧复选框可控制哪些客户端参与自动监听（全未勾选时默认监听全部）。
+            </div>
+          </section>
+
+          <section class="diag-pane">
+            <div class="pane-head">
+              <span>自动启动与退出联动</span>
+            </div>
+            <div class="pref-stack">
+              <div class="pref-card">
+                <div class="pref-row-between">
+                  <div style="min-width:0;flex:1;">
+                    <div class="pref-title">启动游戏时自动启动 AFC</div>
+                    <div class="muted-line">开启后注册当前用户登录自启（无需管理员权限）并立即启动低占用后台监听，检测到游戏启动自动弹出主面板。</div>
+                  </div>
+                  <button type="button" class="btn-secondary btn-sm" id="btn-auto-start-game">已关闭</button>
+                </div>
+                <div class="launcher-status-row">
+                  <span class="status-pill" id="pill-task-status">开机自启：未注册</span>
+                  <span class="status-pill" id="pill-watcher-status">后台监听：未运行</span>
+                </div>
+              </div>
+
+              <div class="pref-card">
+                <div class="pref-row-between">
+                  <div style="min-width:0;flex:1;">
+                    <div class="pref-title">启动 AFC 时同时启动默认游戏</div>
+                    <div class="muted-line" id="txt-default-game-label">当前默认：未选择（自动取首项已识别客户端）</div>
+                  </div>
+                  <button type="button" class="btn-secondary btn-sm" id="btn-launch-game-on-start">已关闭</button>
+                </div>
+              </div>
+
+              <div class="pref-card">
+                <div class="pref-row-between">
+                  <div style="min-width:0;flex:1;">
+                    <div class="pref-title">随游戏进程关闭自动退出 AFC</div>
+                    <div class="muted-line">当本次会话检测到的所有目标游戏进程连续退出 3 秒后，AFC 自动安全退出避免驻留后台。</div>
+                  </div>
+                  <button type="button" class="btn-secondary btn-sm" id="btn-auto-exit-game">已关闭</button>
+                </div>
+              </div>
+
+              <div class="csv-explain-card">
+                <div class="pref-title">触发行为说明</div>
+                <p class="muted-line" style="margin:6px 0 0;">
+                  自动启动后，AFC 仅弹出主面板并自动绑定对应游戏或模拟器窗口，<strong>不会自动开始计数</strong>，进入关卡后仍由你手动点击「开始」。
+                </p>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- 通用轻量弹窗 -->
+  <div class="modal-backdrop hidden" id="modal-dialog">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="modal-title">确认操作</h3>
+        <button type="button" class="btn-ghost btn-xs" id="modal-close">关闭</button>
+      </div>
+      <div class="modal-body" id="modal-body"></div>
+      <div class="modal-foot">
+        <button type="button" class="btn-ghost btn-sm" id="modal-cancel">取消</button>
+        <button type="button" class="btn-primary btn-sm" id="modal-ok">确定</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 交互式 ROI 框选 + 8× 放大镜微调弹窗 -->
+  <div class="modal-backdrop hidden" id="modal-boxpick">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h3>交互式 ROI 框选与 8× 放大镜微调</h3>
+        <div class="pane-actions">
+          <div class="nudge-target-seg">
+            <button type="button" class="btn-ghost btn-xs active" data-roi-target="bar">费用条</button>
+            <button type="button" class="btn-ghost btn-xs" data-roi-target="pause">暂停键</button>
+            <button type="button" class="btn-ghost btn-xs" data-roi-target="speed">倍速键</button>
+          </div>
+          <button type="button" class="btn-secondary btn-xs" id="btn-boxpick-refresh">重新抓帧</button>
+          <button type="button" class="btn-ghost btn-xs" id="btn-boxpick-close">关闭</button>
+        </div>
+      </div>
+      <div class="boxpick-body">
+        <div class="boxpick-stage" id="boxpick-stage">
+          <canvas id="cv-boxpick-main"></canvas>
+        </div>
+        <div class="boxpick-side">
+          <div class="pane-head" style="margin-bottom:0;">
+            <span>8× 像素放大镜</span>
+            <span class="muted-line" style="font-size:11px;">拖拽画框 · 实时显界</span>
+          </div>
+          <canvas id="cv-boxpick-zoom" width="240" height="156"></canvas>
+          <div class="boxpick-readout num-tab" id="txt-boxpick-rect">Bar: (0, 0, 0, 0)</div>
+
+          <div class="boxpick-nudge-panel">
+            <div class="nudge-pad">
+              <button type="button" class="btn-secondary btn-xs" data-nudge="0,-1">上</button>
+              <div class="nudge-mid">
+                <button type="button" class="btn-secondary btn-xs" data-nudge="-1,0">左</button>
+                <button type="button" class="btn-secondary btn-xs" data-nudge="1,0">右</button>
+              </div>
+              <button type="button" class="btn-secondary btn-xs" data-nudge="0,1">下</button>
+            </div>
+            <div class="boxpick-size-grid">
+              <div class="nudge-row">
+                <span>宽度</span>
+                <div class="pane-actions">
+                  <button type="button" class="btn-ghost btn-xs" data-size="-1,0">W-</button>
+                  <button type="button" class="btn-ghost btn-xs" data-size="1,0">W+</button>
+                </div>
+              </div>
+              <div class="nudge-row">
+                <span>高度</span>
+                <div class="pane-actions">
+                  <button type="button" class="btn-ghost btn-xs" data-size="0,-1">H-</button>
+                  <button type="button" class="btn-ghost btn-xs" data-size="0,1">H+</button>
+                </div>
+              </div>
+              <div class="nudge-row">
+                <span>步长</span>
+                <select id="sel-nudge-step" class="compact-select">
+                  <option value="1" selected>1 px</option>
+                  <option value="3">3 px</option>
+                  <option value="10">10 px</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div class="boxpick-actions">
+            <button type="button" class="btn-primary btn-sm" id="btn-boxpick-apply">应用框选</button>
+            <button type="button" class="btn-secondary btn-sm" id="btn-calib-save">保存校准</button>
+            <button type="button" class="btn-ghost btn-sm" id="btn-calib-reset">恢复默认</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-host" class="toast-host" aria-live="polite"></div>
+
+  <script src="/static/audio.js"></script>
+  <script src="/static/ruler.js"></script>
+  <script src="/static/timeline_track.js"></script>
+  <script src="/static/telemetry.js"></script>
+  <script src="/static/studio.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>
