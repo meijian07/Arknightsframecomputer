@@ -4,7 +4,7 @@
 
 ## [Unreleased]
 
-## [2.0.0] - 2026-12-23
+## [1.3.0] - 2026-12-23
 
 ### Added
 - 建立分层 Agent 项目日志体系：精简顶层 `AGENTS.md`，新增 `docs/decisions/ADR-0001-clock-first-architecture.md`、`docs/devlog/` 迭代日志与本 `CHANGELOG.md`。
