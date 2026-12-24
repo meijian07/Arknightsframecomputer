@@ -246,4 +246,4 @@ AFC/
 - [ArknightsCostBarRuler](https://github.com/ZeroAd-06/ArknightsCostBarRuler)：校准思路的重要参考。
 - [MaaAssistantArknights](https://github.com/MaaAssistantArknights/MaaAssistantArknights)：图像识别思路参考。
 - [arknights-frame-assistant](https://github.com/CloudTracey/arknights-frame-assistant)：不可或缺的测试工具。
-- DSv4f，她构建了本项目最初的主要代码，以及所有参与测试和提供反馈的玩家。
+- 所有参与测试和提供反馈的玩家。
