@@ -60,6 +60,10 @@ class BattleGate:
         self._drag_blank_run: int = 0
         # 费用条在 TRACK 态下连续像素不变的累计秒数（防鼠标遮挡暂停键 / 弹窗误跑表）
         self._track_still_s: float = 0.0
+        # 暂停态且暂停键被遮挡期间，费用条有效正向推进的连续次数（自动解锁恢复计数）
+        self._occ_bar_adv: int = 0
+        # 边界态（EMPTY / fill < 2 / fill >= visible_w - 2）费用条连续静止秒数
+        self._edge_still_s: float = 0.0
 
     def reset_battle(self) -> None:
         self._run_prev = None
@@ -71,6 +75,8 @@ class BattleGate:
         self._bullet = False
         self._drag_blank_run = 0
         self._track_still_s = 0.0
+        self._occ_bar_adv = 0
+        self._edge_still_s = 0.0
 
     def update(self, bar: BarReading, pause: PauseReading,
                speed: SpeedReading, dt: float = 0.0,
@@ -93,24 +99,46 @@ class BattleGate:
             self._bullet = False
             self._drag_blank_run = 0
 
-        # 2) 暂停键滞回
-        if not pause.drawn:
-            # 按钮被遮挡/压暗不可见时：若之前已暂停则保持暂停；若从未见过运行态则保守暂停
+        # 2) 暂停键滞回与遮挡保持（先取上一拍费用条读数，供遮挡期间费用条推进解锁）
+        prev_fill = self._last_fill
+        prev_state = self._last_state
+        pause_occluded = bool(getattr(pause, 'occluded', False))
+        occ_bar_resumed = False
+        bar_can_adv = (
+            bar.state in ('TRACK', 'MAX_COVER')
+            and prev_state in ('TRACK', 'MAX_COVER', 'EMPTY')
+            and not bar.occluded
+        )
+        prev_fill_eff = 0 if prev_state == 'EMPTY' else prev_fill
+        if (pause_occluded and self._run_prev is False
+                and bar_can_adv and prev_fill_eff is not None
+                and bar.fill > prev_fill_eff):
+            self._occ_bar_adv += 1
+            if (self._occ_bar_adv >= 2
+                    or (prev_state in ('TRACK', 'MAX_COVER') and (bar.fill - prev_fill_eff) >= 3)):
+                occ_bar_resumed = True
+        elif not pause_occluded or self._run_prev is not False:
+            self._occ_bar_adv = 0
+
+        if not pause.drawn or pause_occluded:
+            # 按钮被遮挡/压暗不可见时：保持上一拍状态（从未见过运行态则保守暂停）；
+            # 若暂停中光标留在按钮上但费用条持续正向推进，自动解锁恢复运行。
             running = False if self._run_prev is None else self._run_prev
+            if pause_occluded and not running and occ_bar_resumed:
+                running = True
+                self._occ_bar_adv = 0
         elif self._run_prev is None:
             running = bool(pause.running)
         elif self._run_prev:
-            running = pause.ratio >= PAUSE_RUN_LO
+            running = bool(pause.running) or pause.ratio >= PAUSE_RUN_LO
         else:
-            running = pause.ratio >= PAUSE_RUN_HI
+            running = bool(pause.running) and pause.ratio >= PAUSE_RUN_HI
         self._run_prev = running
         paused = not running
 
         # 3) 关卡内外判定（进关必见 HUD；关内放宽至 HUD 或费用条在动）
         hud_present = bool(pause.drawn or speed.drawn or speed.has_digit or speed.bullet)
         bar_present = bar.state in BAR_PRESENT_STATES
-        prev_fill = self._last_fill
-        prev_state = self._last_state
         bar_moved = (
             bar.state == 'TRACK'
             and prev_state == 'TRACK'
@@ -143,12 +171,15 @@ class BattleGate:
             self._bullet = False
             self._drag_blank_run = 0
             self._track_still_s = 0.0
+            self._occ_bar_adv = 0
+            self._edge_still_s = 0.0
             return GateState(False, running, paused, 0.0, self.last_m, False)
 
         if paused:
             # 真正暂停态（暂停键显示 ▶）必须清零静止计时，并已同步 _last_fill，
             # 避免暂停 >=0.35s 后解暂停第 1 帧（费用条尚未跳像素）立即误触发 bar-still-freeze。
             self._track_still_s = 0.0
+            self._edge_still_s = 0.0
             return GateState(True, False, True, 0.0, self.last_m, self._bullet)
 
         eff_bar_w = max(1.0, float(bar_w))
@@ -160,6 +191,7 @@ class BattleGate:
         if (bar.occluded and bar.occluded_cols >= MODAL_OCC_FRAC * eff_bar_w
                 and not speed.has_digit and not speed.bullet):
             self._track_still_s = 0.0
+            self._edge_still_s = 0.0
             return GateState(True, False, True, 0.0, self.last_m,
                              self._bullet, 'modal-occluded')
 
@@ -205,8 +237,31 @@ class BattleGate:
         worst_plateau_frames = math.ceil(eff_period / eff_bar_w) + 1
         worst_plateau_s = worst_plateau_frames / eff_rate
         still_limit_s = max(0.35, 3.5 / px_per_sec, worst_plateau_s * 2.5)
-        if self._track_still_s >= still_limit_s:
-            # 触发静止冻结时不清零 _track_still_s，保持持续冻结直到费用条移动或真正进入暂停态
+
+        # 5.5) 边界态（EMPTY / fill < 2 / fill >= visible_w - 2）静止保护：
+        #      防止运行中在条空/满条末像素边界暂停且光标恰好挡住暂停键时无限跑表。
+        any_bullet = explicit_bullet or (warn == 'bullet-assumed')
+        is_edge_bar = (
+            not any_bullet
+            and not bar.occluded
+            and bar.state in ('TRACK', 'EMPTY')
+            and (bar.state == 'EMPTY' or bar.fill < 2 or bar.fill >= eff_visible_w - 2)
+        )
+        if is_edge_bar:
+            if prev_state == bar.state and prev_fill == bar.fill:
+                self._edge_still_s += max(0.0, dt)
+            else:
+                self._edge_still_s = 0.0
+        else:
+            self._edge_still_s = 0.0
+
+        if pause_occluded:
+            edge_limit_s = max(0.65, 16.0 / eff_rate, still_limit_s * 1.5)
+        else:
+            edge_limit_s = max(1.20, 20.0 / eff_rate, still_limit_s * 2.0)
+
+        if self._track_still_s >= still_limit_s or self._edge_still_s >= edge_limit_s:
+            # 触发静止冻结时不清零静止计时，保持持续冻结直到费用条移动或真正进入暂停态
             return GateState(True, False, True, 0.0, self.last_m,
                              self._bullet, 'bar-still-freeze')
 

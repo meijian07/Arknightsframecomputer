@@ -149,6 +149,9 @@ class PauseReading:
     drawn: bool = True
     solid: float = 0.0   # 上面那个判据用的**实心占比**（3x3 腐蚀一遍后的），
                          # 自检 / 面板显示用：ratio 到 0.24 也可能一个实心块都没有。
+    # 鼠标光标等亮物遮挡/贴邻暂停键：ratio >= RUN_PAUSE_RATIO_MIN 但不符合运行态双竖条几何结构。
+    # 门控器据此保持上一拍状态（不会把 ▶+光标 误判成运行中，也不会把 ❚❚+光标 误判成暂停）。
+    occluded: bool = False
 
 
 @dataclass
@@ -629,11 +632,82 @@ def read_sign(roi: np.ndarray, layout: Layout) -> SignReading:
                        thr=thr)
 
 
+def _pause_has_two_bars(mask: np.ndarray) -> bool:
+    """校验 PAUSE_SHAPE_BAND 二值掩码是否符合运行态 `❚❚` 的双平行竖条 + 暗缝几何结构。
+
+    只看亮点占比（ratio）时，暂停态 `▶` 加上鼠标光标或浮层亮字很容易顶过 0.20 误判为运行。
+    真 `❚❚` 在顶部条带的每一行都是两条宽度接近、间距固定且纵向平行的实心竖条。
+    """
+    n_rows, w = mask.shape
+    if n_rows < 2 or w < 16:
+        return False
+    min_run = max(2, int(round(w * 0.02)))
+    padded = np.zeros((n_rows, w + 2), dtype=np.int8)
+    padded[:, 1:-1] = mask
+    diff = np.diff(padded, axis=1)
+    row_sums = mask.sum(axis=1)
+
+    a0s, a1s, b0s, b1s, extras = [], [], [], [], []
+    for y in range(n_rows):
+        d = diff[y]
+        starts = np.flatnonzero(d == 1)
+        ends = np.flatnonzero(d == -1) - 1
+        if starts.size < 2:
+            continue
+        keep = (ends - starts + 1) >= min_run
+        starts = starts[keep]
+        ends = ends[keep]
+        if starts.size < 2:
+            continue
+        for i in range(starts.size - 1):
+            a0 = int(starts[i])
+            a1 = int(ends[i])
+            b0 = int(starts[i + 1])
+            b1 = int(ends[i + 1])
+            wa = (a1 - a0 + 1) / w
+            wb = (b1 - b0 + 1) / w
+            gap = (b0 - a1 - 1) / w
+            if 0.06 <= wa <= 0.19 and 0.06 <= wb <= 0.19 and 0.035 <= gap <= 0.14:
+                if max(wa, wb) <= 1.65 * min(wa, wb):
+                    a0s.append(a0)
+                    a1s.append(a1)
+                    b0s.append(b0)
+                    b1s.append(b1)
+                    pair_px = (a1 - a0 + 1) + (b1 - b0 + 1)
+                    extras.append((int(row_sums[y]) - pair_px) / w)
+                    break
+
+    min_valid_rows = max(2, int(round(n_rows * 0.65)))
+    if len(a0s) < min_valid_rows:
+        return False
+
+    a0a = np.array(a0s, dtype=np.float32)
+    a1a = np.array(a1s, dtype=np.float32)
+    b0a = np.array(b0s, dtype=np.float32)
+    b1a = np.array(b1s, dtype=np.float32)
+    was = (a1a - a0a + 1.0) / w
+    wbs = (b1a - b0a + 1.0) / w
+    gaps = (b0a - a1a - 1.0) / w
+    ca = 0.5 * (a0a + a1a) / w
+    cb = 0.5 * (b0a + b1a) / w
+    dist = cb - ca
+    px_tol = max(0.045, 2.5 / w)
+    mean_extra = sum(extras) / len(extras)
+    return bool(
+        float(was.max() - was.min()) <= px_tol
+        and float(wbs.max() - wbs.min()) <= px_tol
+        and float(gaps.max() - gaps.min()) <= px_tol
+        and float(dist.max() - dist.min()) <= px_tol
+        and mean_extra <= 0.08
+    )
+
+
 def read_pause(roi: np.ndarray, layout: Layout) -> PauseReading:
     """读暂停键。
 
     只取字形顶部的条带：单三角（已暂停）顶部很窄，双竖条（运行中）顶部是两个整宽矩形，
-    两者亮点数差约 4 倍（实测 0.063 vs 0.24），所以用占比判别很稳。
+    两者亮点数差约 4 倍（实测 0.063 vs 0.24）。同时校验「双平行竖条 + 暗缝」几何结构，
+    避免鼠标光标或浮层亮块挡在 `▶` 上把占比顶过阈值而误判成运行中。
 
     除此之外还单独回答「这个键画出来了没有」（drawn）：见 PauseReading.drawn。
     """
@@ -651,8 +725,10 @@ def read_pause(roi: np.ndarray, layout: Layout) -> PauseReading:
     ratio = float(mask.sum()) / float(mask.size)
     solid = solid_frac(mask, 1)
     drawn = solid >= PAUSE_GLYPH_MIN
-    return PauseReading(ratio=ratio, running=ratio >= RUN_PAUSE_RATIO_MIN,
-                        drawn=drawn, solid=solid)
+    two_bars = bool(drawn and ratio >= RUN_PAUSE_RATIO_MIN and _pause_has_two_bars(mask))
+    occluded = bool(drawn and not two_bars and ratio >= RUN_PAUSE_RATIO_MIN)
+    return PauseReading(ratio=ratio, running=two_bars,
+                        drawn=drawn, solid=solid, occluded=occluded)
 
 
 # ---- 倍速键上的「三个三角（>>>）」= 子弹时间 ----

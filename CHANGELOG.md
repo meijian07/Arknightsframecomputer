@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### Changed
+- 开源协议由 MIT 切换为 CC BY-NC-SA 4.0（同步更新 `LICENSE` 与 `pyproject.toml`），并按 v1.3 架构与 PRTS Studio 界面全面重写 `README.md`。
+
+### Fixed
+- 修复鼠标光标遮挡暂停键导致暂停态误跑表问题（基于 `Desktop 2026.12.23 - 16.54.54.01.mp4`）：`features.py` 新增暂停键「双平行竖条 + 中间暗缝」几何校验与 `PauseReading.occluded` 标记，`battle_gate.py` 接入遮挡保持、费用条推进解锁与边界静止停表保护，`counter.py` 与 `state.py` 同步防护，并补充 2 项专项单测（85/85 通过）。
+
 ## [1.3.0] - 2026-12-23
 
 ### Added

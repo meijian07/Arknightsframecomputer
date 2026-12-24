@@ -416,7 +416,9 @@ class Counter:
         # 暂停键读数带滞回：占比落在中间那条带里就沿用上一拍。
         # 实测「已暂停 0.078 / 运行中 0.245」分得很开，中间带里全是按钮淡入淡出的过渡帧；
         # 单门限会让状态在那儿来回翻，帧操（快速暂停/继续）时尤其明显。
-        if pause.ratio >= PAUSE_RUN_RATIO:
+        if getattr(pause, 'occluded', False):
+            running = False if self._run_prev is None else self._run_prev
+        elif pause.ratio >= PAUSE_RUN_RATIO:
             running = True
         elif pause.ratio <= PAUSE_STOP_RATIO:
             running = False

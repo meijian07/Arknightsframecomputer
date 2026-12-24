@@ -1415,6 +1415,120 @@ class TestClockFirstEngine(unittest.TestCase):
             idx += 1; t += 0.010
         self.assertEqual(res2.elapsed, 0, f'满费子弹时间短步进不应被误落定为 1，实得 {res2.elapsed} ({res2.elapsed_f:.3f})')
 
+    def test_read_pause_rejects_mouse_cursor_over_paused_triangle(self):
+        """暂停态 `▶` 叠加大面积亮白鼠标光标（ratio 达 0.25..0.40）必须判 running=False, occluded=True，
+        且无论费用条处于 EMPTY、满宽 fill=visible_w 还是 MAX，计数器均保持暂停 elapsed==0。"""
+        from akframe.features import read_pause
+        from akframe.geometry import Layout, Rect
+
+        w, h = 200, 160
+        lay = Layout(
+            width=2560, height=1600, scale=1.3333,
+            bar=Rect(2320, 1235, 240, 17),
+            pause=Rect(0, 0, w, h),
+            speed=Rect(2080, 40, 200, 160),
+            sign=Rect(2420, 1184, 56, 14),
+            buttons_visible=True,
+        )
+        # 构造暂停态单三角 ▶（顶部窄、向下迅速变宽）+ 贴邻的不规则亮白光标
+        roi = np.full((h, w), 25, dtype=np.uint8)
+        for y in range(42, 86):
+            half_w = int(round((y - 42) * 0.9))
+            roi[y, 98:min(w, 106 + half_w)] = 250
+        # 叠加一块位于三角右侧斜向延伸的白色光标，把 PAUSE_SHAPE_BAND 亮点占比顶到 ~0.30
+        for y in range(30, 72):
+            x0 = 132 + (y - 30) // 2
+            x1 = min(w, x0 + 38)
+            roi[y, x0:x1] = 248
+
+        pr = read_pause(roi, lay)
+        self.assertTrue(pr.drawn)
+        self.assertGreaterEqual(pr.ratio, 0.22)
+        self.assertFalse(pr.running, f'▶+光标不应误判运行: {pr}')
+        self.assertTrue(pr.occluded, f'▶+光标应标记 occluded=True: {pr}')
+
+        # 在 EMPTY / fill=visible_w / MAX 三种费用条状态下都必须严格保持暂停
+        bar_w = 216
+        for br in (_bar(0, 'EMPTY', bar_w=bar_w),
+                   _bar(bar_w, 'TRACK', bar_w=bar_w),
+                   _bar(0, 'MAX', bar_w=bar_w)):
+            ctr = ClockFirstCounter(bar_w=bar_w, fps=60.0, bar_width_frac=216.0,
+                                    visible_w=bar_w, frames_per_cost=30.0)
+            for i in range(90):
+                res = ctr.step(i, i / 60.0, br, pr, _speed(1.0))
+            self.assertEqual(res.elapsed, 0, f'bar={br.state}/{br.fill} 下误计数: {res}')
+            self.assertEqual(res.mode, 'pause')
+
+    def test_pause_occluded_holds_running_resumes_on_bar_move_and_edge_freezes(self):
+        """验证 pause.occluded 三项门控行为：
+        1) 运行中光标扫过 ❚❚ 保持运行不误暂停；
+        2) 暂停中光标留在按钮上，解暂停后费用条正向推进 2 次自动解锁恢复计数；
+        3) 运行中停在 EMPTY 或 fill==visible_w 边界且光标滞留暂停键时触发 bar-still-freeze。"""
+        bar_w = 216
+        pr_occ = PauseReading(ratio=0.30, running=False, drawn=True, solid=0.14, occluded=True)
+
+        # 1) 运行中光标遮挡 ❚❚：保持运行不误暂停
+        c1 = ClockFirstCounter(bar_w=bar_w, fps=60.0, bar_width_frac=216.0,
+                               visible_w=bar_w, frames_per_cost=30.0)
+        t = 0.0
+        idx = 0
+        for f in range(4):
+            fill = int(round(f * 7.2))
+            c1.step(idx, t, _bar(fill, 'TRACK' if fill >= 2 else 'EMPTY', bar_w=bar_w),
+                    _pause(True), _speed(1.0))
+            idx += 1; t += 1.0 / 60.0
+        # 连续 0.15s 光标遮挡暂停键（费用条照常推进），不能误暂停
+        for f in range(4, 13):
+            fill = 22 + (f - 4) * 4
+            res = c1.step(idx, t, _bar(fill, 'TRACK', bar_w=bar_w), pr_occ, _speed(1.0))
+            self.assertNotEqual(res.mode, 'pause', f'运行中遮挡暂停键不应误暂停: idx={idx}, {res}')
+            idx += 1; t += 1.0 / 60.0
+
+        # 2) 暂停中光标留在按钮上，解暂停后费用条正向推进 2 次自动解锁
+        c2 = ClockFirstCounter(bar_w=bar_w, fps=60.0, bar_width_frac=216.0,
+                               visible_w=bar_w, frames_per_cost=30.0)
+        t = 0.0
+        idx = 0
+        for _ in range(10):
+            r = c2.step(idx, t, _bar(50, 'TRACK', bar_w=bar_w), _pause(False), _speed(1.0))
+            idx += 1; t += 1.0 / 60.0
+        self.assertEqual(r.mode, 'pause')
+        # 遮挡期间费用条不动 -> 继续保持暂停
+        for _ in range(10):
+            r = c2.step(idx, t, _bar(50, 'TRACK', bar_w=bar_w), pr_occ, _speed(1.0))
+            idx += 1; t += 1.0 / 60.0
+        self.assertEqual(r.mode, 'pause')
+        # 解暂停后费用条连续正向推进 2 次（50 -> 51 -> 52）-> 自动解锁恢复运行
+        c2.step(idx, t, _bar(51, 'TRACK', bar_w=bar_w), pr_occ, _speed(1.0))
+        idx += 1; t += 1.0 / 60.0
+        r_unlock = c2.step(idx, t, _bar(52, 'TRACK', bar_w=bar_w), pr_occ, _speed(1.0))
+        self.assertNotEqual(r_unlock.mode, 'pause', f'费用条连续推进后应自动解锁恢复计数: {r_unlock}')
+
+        # 3) 运行中停在 EMPTY 与 fill==visible_w 边界且光标滞留暂停键 -> 触发 bar-still-freeze
+        for edge_bar in (_bar(0, 'EMPTY', bar_w=bar_w), _bar(bar_w, 'TRACK', bar_w=bar_w)):
+            c3 = ClockFirstCounter(bar_w=bar_w, fps=60.0, bar_width_frac=216.0,
+                                   visible_w=bar_w, frames_per_cost=30.0)
+            t = 0.0
+            idx = 0
+            # 先确认进入运行态
+            for _ in range(3):
+                c3.step(idx, t, edge_bar, _pause(True), _speed(1.0))
+                idx += 1; t += 1.0 / 60.0
+            # 随后光标滞留暂停键且边界费用条长时间静止（1.5s），必须冻结
+            saw_freeze = False
+            for _ in range(90):
+                r3 = c3.step(idx, t, edge_bar, pr_occ, _speed(1.0))
+                idx += 1; t += 1.0 / 60.0
+                if r3.warn == 'bar-still-freeze':
+                    saw_freeze = True
+            self.assertTrue(saw_freeze, f'边界 {edge_bar.state}/{edge_bar.fill} + pause.occluded 必须触发 bar-still-freeze')
+            el_frozen = r3.elapsed
+            # 继续静止 1.0s，不得再增长
+            for _ in range(60):
+                r4 = c3.step(idx, t, edge_bar, pr_occ, _speed(1.0))
+                idx += 1; t += 1.0 / 60.0
+            self.assertEqual(r4.elapsed, el_frozen, 'bar-still-freeze 后不得继续凭空计数')
+
 
 if __name__ == '__main__':
     unittest.main()

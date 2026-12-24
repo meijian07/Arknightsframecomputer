@@ -737,7 +737,7 @@ class ClockFirstCounter:
                                 and self._pause_stable_fill >= int(self.visible_w * 0.7)
                                 and bar.state == 'EMPTY'
                             )
-                            if is_track_fwd or is_wrap_empty:
+                            if not getattr(pause, 'occluded', False) and (is_track_fwd or is_wrap_empty):
                                 same_cand = (
                                     self._pause_cand_state == bar.state
                                     and (
