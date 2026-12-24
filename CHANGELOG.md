@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-24
+
 ### Changed
 - 开源协议由 MIT 切换为 CC BY-NC-SA 4.0（同步更新 `LICENSE` 与 `pyproject.toml`），并按 v1.3 架构与 PRTS Studio 界面全面重写 `README.md`。
 
