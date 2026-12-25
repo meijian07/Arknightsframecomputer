@@ -371,7 +371,7 @@ html.is-borderless .main-hero.dragging {
 
 .cost-rail-fill {
   height: 100%;
-  width: 0%;
+  width: 100%;
   background: var(--accent);
 }
 

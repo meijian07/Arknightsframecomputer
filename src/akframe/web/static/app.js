@@ -468,7 +468,8 @@
     const fExact = snap.elapsed_f || 0;
 
     if (VIEW === 'main') {
-      const stateWord = !snap.started ? '待命' : (snap.manual_pause ? '已暂停' : (snap.running ? '计数中' : '游戏暂停'));
+      const isWaitingBattle = Boolean(snap.started && !snap.manual_pause && snap.mode === 'idle');
+      const stateWord = !snap.started ? '待命' : (snap.manual_pause ? '已暂停' : (isWaitingBattle ? '等待进关' : (snap.running ? '计数中' : '游戏暂停')));
       const led = document.getElementById('led-source');
       led.className = 'status-led ' + (snap.errors ? 'error' : (snap.started && !snap.manual_pause && snap.running ? 'running' : (snap.manual_pause || !snap.running ? 'paused' : '')));
       led.title = stateWord;
@@ -476,7 +477,10 @@
       document.getElementById('main-frame').textContent = String(fInt);
       document.getElementById('main-time').textContent = fmtTime(snap.game_time_s);
       const speedEl = document.getElementById('main-speed');
-      if (snap.bullet) {
+      if (isWaitingBattle) {
+        speedEl.textContent = '等待进关';
+        speedEl.title = '黑屏/加载中，战斗开始后自动计数';
+      } else if (snap.bullet) {
         speedEl.textContent = '0.2X';
         speedEl.title = '子弹时间 (6 帧/秒)';
       } else {
@@ -489,7 +493,7 @@
       for (const c of appState.cues) {
         if (c.frame > maxFrame) maxFrame = c.frame;
       }
-      const pct = maxFrame > 0 ? Math.max(0, Math.min(100, (fExact / maxFrame) * 100)) : 0;
+      const pct = maxFrame > 0 ? Math.max(0, Math.min(100, (fExact / maxFrame) * 100)) : 100;
       const fillEl = document.getElementById('main-bar-fill');
       fillEl.style.width = `${pct.toFixed(1)}%`;
       fillEl.className = 'cost-rail-fill';

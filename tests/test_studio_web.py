@@ -565,6 +565,28 @@ class TestLauncherApi(unittest.TestCase):
                 srv.stop()
                 mon.stop()
 
+    def test_monitor_ui_scaler_preserves_zero(self):
+        """ui_scaler=0.0 时，桥接层与校准重置必须保留 0.0，不能被 falsy 逻辑覆盖为 1.0。"""
+        from akframe.geometry import layout_for
+        from akframe.web.bridge import StudioBridge, _monitor_ui_scaler
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = DemoMonitor(size=(2560, 1483), ui_scaler=0.0)
+            self.assertEqual(_monitor_ui_scaler(mon), 0.0)
+            self.assertEqual(_monitor_ui_scaler(type('M', (), {'ui_scaler': None})()), 1.0)
+            bridge = StudioBridge(
+                mon,
+                maps_dir=tmp,
+                calib_path=os.path.join(tmp, 'calib.json'),
+                settings_path=os.path.join(tmp, 'settings.json'),
+            )
+            self.assertEqual(bridge._pc_params['ui_scaler'], 0.0)
+            expected = layout_for(2560, 1483, ui_scaler=0.0)
+            out = bridge.reset_calibration()
+            self.assertEqual(out['layout']['speed'], expected.speed.to_dict())
+            self.assertEqual(out['layout']['pause'], expected.pause.to_dict())
+            mon.stop()
+
 
 if __name__ == '__main__':
     unittest.main()

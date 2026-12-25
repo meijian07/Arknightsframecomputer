@@ -490,6 +490,9 @@ class ClockFirstCounter:
             self._reset_pause_tracking()
             self._reset_burst_tracking()
             self._reset_initial_empty_tracking(clear_zero_fill=False)
+            if self.elapsed == 0:
+                # 黑屏/加载阶段点「开始」时，丢弃待机前探测到的杂像素起点，确保进关首费从 0 精确起锚
+                self._zero_start_fill = 0
             self._empty_tap_brake_f = 0.0
             self._auto_prev_state = ''
             self._auto_prev_fill = None

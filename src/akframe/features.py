@@ -46,6 +46,10 @@ BAR_MIN_FRAC = 0.625
 # 就说明灰是盖上去的（部署网格 / 拖拽遮罩），不是真满费。真满费左端没有白条，
 # 仍走 BAR_MIN_FRAC 的满费判据。正常推进时 grey146 实测是 0，5% 留足了余量。
 MAX_COVER_MIN_FRAC = 0.05
+# 按钮「变亮」亮度门限：区分进关标题淡出时的灰暗按钮（实测 p95=108..144）
+# 与战斗正式开始时的纯白按钮（实测全部 20 段真机切片首帧 p95=242..255）。
+# 仅用于 idle -> battle 初次进关判定，不影响关内暗态部署遮罩。
+ENTRY_BRIGHT_MIN = 190.0
 REL_THR = 0.35       # 相对阈值：median + REL_THR * (max - median)
 
 # ---- 亮度自适应（HDR / 整体压暗）----
@@ -152,6 +156,8 @@ class PauseReading:
     # 鼠标光标等亮物遮挡/贴邻暂停键：ratio >= RUN_PAUSE_RATIO_MIN 但不符合运行态双竖条几何结构。
     # 门控器据此保持上一拍状态（不会把 ▶+光标 误判成运行中，也不会把 ❚❚+光标 误判成暂停）。
     occluded: bool = False
+    # 按钮顶部条带 p95 是否达到亮白门限 ENTRY_BRIGHT_MIN（区分进关暗态标题期与真正开战）
+    bright: bool = True
 
 
 @dataclass
@@ -169,6 +175,8 @@ class SpeedReading:
     # 「三个三角（>>>）」的形状分：跟 templates/bullet.npy 的最大相关系数（见
     # GLYPH_NCC_MIN 那段）。子弹时间就是靠它认的；读得到数字时不算，是 nan。
     glyph: float = float('nan')
+    # 按钮关键条带亮度是否达到亮白门限 ENTRY_BRIGHT_MIN（用于初次进关判定）
+    bright: bool = True
 
 
 def rel_threshold(roi: np.ndarray, robust: bool = False) -> float:
@@ -720,15 +728,38 @@ def read_pause(roi: np.ndarray, layout: Layout) -> PauseReading:
         return PauseReading(ratio=1.0, running=True)
     r0, r1 = layout.pause.band_rows(*PAUSE_SHAPE_BAND)
     band = roi[r0:r1 + 1, :]
-    thr = rel_threshold(roi, robust=True)
+    med = float(np.median(roi))
+    hi = float(np.percentile(roi, 99))
+    if hi - med < ARROW_MIN_CONTRAST:
+        return PauseReading(ratio=0.0, running=False, drawn=False, solid=0.0,
+                            occluded=False, bright=False)
+    thr = med + REL_THR * (hi - med)
     mask = band > thr
     ratio = float(mask.sum()) / float(mask.size)
     solid = solid_frac(mask, 1)
     drawn = solid >= PAUSE_GLYPH_MIN
     two_bars = bool(drawn and ratio >= RUN_PAUSE_RATIO_MIN and _pause_has_two_bars(mask))
     occluded = bool(drawn and not two_bars and ratio >= RUN_PAUSE_RATIO_MIN)
+    bright = bool(float(np.percentile(band, 95)) >= ENTRY_BRIGHT_MIN)
+    if not two_bars and not occluded:
+        rh = roi.shape[0]
+        for frac in (-0.04, 0.04, -0.08, 0.08):
+            dy = int(round(rh * frac))
+            if dy == 0 or r0 + dy < 0 or r1 + dy >= rh:
+                continue
+            sub_band = roi[r0 + dy:r1 + dy + 1, :]
+            sub_mask = sub_band > thr
+            sub_ratio = float(sub_mask.sum()) / float(sub_mask.size)
+            if sub_ratio < RUN_PAUSE_RATIO_MIN:
+                continue
+            sub_solid = solid_frac(sub_mask, 1)
+            if sub_solid >= PAUSE_GLYPH_MIN and _pause_has_two_bars(sub_mask):
+                sub_bright = bool(float(np.percentile(sub_band, 95)) >= ENTRY_BRIGHT_MIN)
+                return PauseReading(ratio=sub_ratio, running=True,
+                                    drawn=True, solid=sub_solid, occluded=False,
+                                    bright=sub_bright)
     return PauseReading(ratio=ratio, running=two_bars,
-                        drawn=drawn, solid=solid, occluded=occluded)
+                        drawn=drawn, solid=solid, occluded=occluded, bright=bright)
 
 
 # ---- 倍速键上的「三个三角（>>>）」= 子弹时间 ----
@@ -930,6 +961,10 @@ def read_speed(roi: np.ndarray, layout: Layout, templates=()) -> SpeedReading:
                             m=float('nan'), bullet=False, conf='low')
     med = float(np.median(roi))
     mx = float(roi.max())
+    if mx - med < ARROW_MIN_CONTRAST:
+        return SpeedReading(digit_ratio=0.0, corr_2x=float('nan'), has_digit=False,
+                            m=float('nan'), bullet=False, conf='low',
+                            drawn=False, solid=0.0, bright=False)
     thr = med + REL_THR * (mx - med)
     r0, r1 = layout.speed.band_rows(*SPEED_DIGIT_BAND)
     c0, c1 = layout.speed.cols_range(*SPEED_DIGIT_COLS)
@@ -953,6 +988,7 @@ def read_speed(roi: np.ndarray, layout: Layout, templates=()) -> SpeedReading:
         ar0, ar1 = layout.speed.band_rows(*SPEED_ARROW_BAND)
         arrow = roi[ar0:ar1 + 1, :]
         hi = float(np.percentile(roi, 99.0))
+        bright = bool(hi >= ENTRY_BRIGHT_MIN)
         if hi - med >= ARROW_MIN_CONTRAST:
             thr_arrow = med + ARROW_REL * (hi - med)
             arrow_mask = arrow >= thr_arrow
@@ -965,14 +1001,16 @@ def read_speed(roi: np.ndarray, layout: Layout, templates=()) -> SpeedReading:
         if glyph >= GLYPH_NCC_MIN:
             return SpeedReading(digit_ratio=digit_ratio, corr_2x=corr, has_digit=False,
                                 m=float('nan'), bullet=True, conf='ok',
-                                solid=arrow_solid, glyph=glyph)
+                                solid=arrow_solid, glyph=glyph, bright=bright)
         # 倍速信息这一刻根本不存在于画面上：沿用上次已知倍速，也不按 1/5 打折。
         # drawn 必须用**实心**判据，不能用占比：关卡外那些细笔画占比能到 0.09（见
         # ARROW_SOLID_MIN），拿占比当「按钮画着」等于给菜单开绿灯 —— 关卡判定就废了。
         return SpeedReading(digit_ratio=digit_ratio, corr_2x=corr, has_digit=False,
                             m=float('nan'), bullet=False, conf='low',
                             drawn=arrow_solid >= ARROW_SOLID_MIN, solid=arrow_solid,
-                            glyph=glyph)
+                            glyph=glyph, bright=bright)
+
+    digit_bright = bool(float(np.percentile(band, 95)) >= ENTRY_BRIGHT_MIN)
 
     # 归一化：按钮有亮/暗两种渲染，绝对值阈值和直接比较都会失效，
     # 复用已算好的 med / mx，Pass 1/2 仅归一化局部 33x111 切片，避免每拍分配整张 float32 ROI。
@@ -990,6 +1028,8 @@ def read_speed(roi: np.ndarray, layout: Layout, templates=()) -> SpeedReading:
     digit_tpls = []
     best_m = None
     best_corr = -2.0
+    best_dy = 0
+    best_dx = 0
     for m_val, _name, arr in templates:
         if m_val < 0:
             # 形状模板（三个三角）：形状跟数字条带完全不同，别拿它比数字。
@@ -1002,9 +1042,9 @@ def read_speed(roi: np.ndarray, layout: Layout, templates=()) -> SpeedReading:
         if c > best_corr:
             best_m, best_corr = m_val, c
 
-    # 若零平移全局最高分低于采纳门限 CORR_2X_MIN（0.60，常见于不同分辨率 / ui_scaler
-    # 带来的 ±10px 偏移）：先试同尺寸缓存偏移快路径，未达高置信度再走粗到细向量化 2D 搜索。
-    if digit_tpls and best_corr < CORR_2X_MIN:
+    # 若零平移全局最高分低于快接受门限 _SPEED_FAST_ACCEPT（0.72，常见于不同分辨率 / ui_scaler
+    # 带来的 ±10~28px 偏移，零平移偶有另一数字蹭到 0.64）：先试同尺寸缓存偏移快路径，未达高置信度再走粗到细向量化 2D 搜索。
+    if digit_tpls and best_corr < _SPEED_FAST_ACCEPT:
         cache_key = (rh, rw, bh, bw)
         cached_map = _SPEED_SHIFT_CACHE.get(cache_key)
         if cached_map:
@@ -1022,6 +1062,7 @@ def read_speed(roi: np.ndarray, layout: Layout, templates=()) -> SpeedReading:
                     sc = _ncc(patch, tpl)
                     if sc > best_corr:
                         best_m, best_corr = m_val, sc
+                        best_dy, best_dx = dy, dx
         if best_corr < _SPEED_FAST_ACCEPT:
             norm_roi = np.clip((roi.astype(np.float32) - med) * inv_span, 0.0, 1.0)
             s_m, s_corr, s_dy, s_dx = _search_speed_2d(
@@ -1029,21 +1070,32 @@ def read_speed(roi: np.ndarray, layout: Layout, templates=()) -> SpeedReading:
             )
             if s_m is not None and s_corr > best_corr:
                 best_m, best_corr = s_m, s_corr
+                best_dy, best_dx = s_dy, s_dx
                 if s_corr >= CORR_2X_MIN and (s_dy != 0 or s_dx != 0):
                     if len(_SPEED_SHIFT_CACHE) >= 32 and cache_key not in _SPEED_SHIFT_CACHE:
                         _SPEED_SHIFT_CACHE.clear()
                     _SPEED_SHIFT_CACHE.setdefault(cache_key, {})[s_m] = (s_dy, s_dx)
     corr = best_corr if best_m is not None else float('nan')
 
+    if best_m is not None:
+        my0 = r0 + best_dy
+        mx0 = c0 + best_dx
+        if 0 <= my0 and my0 + bh <= rh and 0 <= mx0 and mx0 + bw <= rw:
+            matched_band = roi[my0:my0 + bh, mx0:mx0 + bw]
+            digit_bright = bool(float(np.percentile(matched_band, 95)) >= ENTRY_BRIGHT_MIN)
+
     if best_m is None or best_corr < CORR_2X_MIN:
-        # 匹配不上：沿用上次已知倍速（由 state.Counter 负责），并标记低置信
+        # 匹配不上：沿用上次已知倍速（由 state.Counter 负责），并标记低置信。
+        # 若已提供数字模板仍未命中 1X/2X，说明只是加载页/菜单杂图，标记 drawn=False 以免误进关。
         return SpeedReading(digit_ratio=digit_ratio, corr_2x=corr,
-                            has_digit=True, m=float('nan'), bullet=False, conf='low')
+                            has_digit=True, m=float('nan'), bullet=False, conf='low',
+                            drawn=not bool(digit_tpls), bright=digit_bright)
 
     conf = 'low' if best_corr < CORR_2X_MIN + 0.15 else 'ok'
 
     return SpeedReading(digit_ratio=digit_ratio, corr_2x=corr,
-                        has_digit=True, m=best_m, bullet=False, conf=conf)
+                        has_digit=True, m=best_m, bullet=False, conf=conf,
+                        bright=digit_bright)
 
 
 def _resize_nearest(src: np.ndarray, h: int, w: int):
@@ -1110,8 +1162,8 @@ def _search_speed_2d(norm_roi: np.ndarray, r0: int, c0: int,
                      bh: int, bw: int, digit_tpls) -> tuple:
     """粗到细向量化 2D 平移搜索，返回 (best_m, best_corr, best_dy, best_dx)。"""
     rh, rw = norm_roi.shape
-    dy_max = max(4, min(10, rh // 14))
-    dx_max = max(6, min(14, rw // 12))
+    dy_max = max(6, min(16, rh // 10))
+    dx_max = max(10, min(28, rw // 7))
     step = 2
     ys = [r0 + dy for dy in range(-dy_max, dy_max + 1, step)
           if 0 <= r0 + dy and r0 + dy + bh <= rh]
@@ -1169,6 +1221,27 @@ def _search_speed_2d(norm_roi: np.ndarray, r0: int, c0: int,
                             best_dy = y0 - r0
                             best_dx = x0 - c0
             if best_m is not None:
+                c_dy, c_dx = best_dy, best_dx
+                for ddy in (-1, 0, 1):
+                    for ddx in (-1, 0, 1):
+                        if ddy == 0 and ddx == 0:
+                            continue
+                        dy = c_dy + ddy
+                        dx = c_dx + ddx
+                        if dy == 0 and dx == 0:
+                            continue
+                        y0 = r0 + dy
+                        x0 = c0 + dx
+                        if y0 < 0 or y0 + bh > rh or x0 < 0 or x0 + bw > rw:
+                            continue
+                        patch = norm_roi[y0:y0 + bh, x0:x0 + bw]
+                        for m_val, tpl in digit_tpls:
+                            sc = _ncc(patch, tpl)
+                            if sc > best_corr:
+                                best_m = m_val
+                                best_corr = sc
+                                best_dy = dy
+                                best_dx = dx
                 return best_m, best_corr, best_dy, best_dx
 
     # 极小 ROI 或降采样索引为空时的标量兜底

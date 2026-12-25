@@ -775,6 +775,13 @@ _kernel32.CloseHandle.argtypes = [wt.HANDLE]
 #     uiScaler                                                     游戏内「UI 缩放」0..1
 
 ARK_REG_PATH = r'Software\Hypergryph\Arknights'
+ARK_REG_PATHS = (
+    ARK_REG_PATH,
+    r'Software\Hypergryph\ArknightsBilibili',
+    r'Software\YoStarEN\Arknights',
+    r'Software\YoStarJP\Arknights',
+    r'Software\YoStarKR\Arknights',
+)
 ARK_SETTING_PREFIX = 'common_setting'
 
 
@@ -782,31 +789,32 @@ def arknights_settings() -> dict:
     """读游戏设置 JSON。读不到（没装、换机器、无权限）返回空 dict，调用方必须容错。"""
     import json
     import winreg
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, ARK_REG_PATH) as key:
-            index = 0
-            while True:
-                try:
-                    name, value, _ = winreg.EnumValue(key, index)
-                except OSError:
-                    return {}
-                index += 1
-                if not name.startswith(ARK_SETTING_PREFIX):
-                    continue
-                if isinstance(value, bytes):
-                    text = value.decode('utf-8', 'ignore').rstrip('\x00')
-                elif isinstance(value, str):
-                    text = value
-                else:
-                    continue
-                try:
-                    data = json.loads(text)
-                except ValueError:
-                    continue
-                if isinstance(data, dict) and 'resolutionSetting' in data:
-                    return data
-    except OSError:
-        return {}
+    for reg_path in ARK_REG_PATHS:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_path) as key:
+                index = 0
+                while True:
+                    try:
+                        name, value, _ = winreg.EnumValue(key, index)
+                    except OSError:
+                        break
+                    index += 1
+                    if not name.startswith(ARK_SETTING_PREFIX):
+                        continue
+                    if isinstance(value, bytes):
+                        text = value.decode('utf-8', 'ignore').rstrip('\x00')
+                    elif isinstance(value, str):
+                        text = value
+                    else:
+                        continue
+                    try:
+                        data = json.loads(text)
+                    except ValueError:
+                        continue
+                    if isinstance(data, dict) and 'resolutionSetting' in data:
+                        return data
+        except OSError:
+            continue
     return {}
 
 

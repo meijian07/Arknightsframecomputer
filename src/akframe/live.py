@@ -437,8 +437,8 @@ class LiveMonitor:
         if self._snap_pending:
             last_res = self.latest.result if self.latest is not None else None
             last_bar_state = last_res.bar_state if last_res is not None else ''
-            # 满费态无白条可吸，避免每 8 拍发起一次无效同步 BitBlt 造成 ~9ms 毛刺
-            if last_bar_state not in ('MAX', 'MAX_FADE'):
+            # 满费态或未进关待机态（黑屏/加载）无白条可吸，避免无效同步 BitBlt
+            if (last_res is None or last_res.mode != 'idle') and last_bar_state not in ('MAX', 'MAX_FADE'):
                 snap_interval = SNAP_EVERY * 4 if last_bar_state == 'EMPTY' else SNAP_EVERY
                 self._snap_try += 1
                 if self._snap_try >= snap_interval:
@@ -509,6 +509,8 @@ class LiveMonitor:
         note = ''
         if res.mode == 'manual-pause':
             note = '计数已暂停（手动，数字按住不动）'
+        elif res.mode == 'idle':
+            note = '等待进入战斗（战斗开始后自动计数）'
         elif res.mode == 'pause':
             note = '已暂停（不计数）'
         elif not res.running:

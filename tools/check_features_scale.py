@@ -57,17 +57,23 @@ def fake_layout(w, h):
 
 
 def read_both(roi, tpls):
-    """同一张图分别用「面积平均」和「最近邻」读一遍（清缓存，避免串味）。"""
-    F._TPL_SHAPE_CACHE.clear()
-    area = F.read_speed(roi, fake_layout(roi.shape[1], roi.shape[0]), tpls)
+    """同一张图分别用「面积平均」和「最近邻」读一遍（清缓存并隔离 2D 搜索，公平对比缩放质量）。"""
     real = F._resize_area
+    real_accept = F._SPEED_FAST_ACCEPT
     try:
+        F._TPL_SHAPE_CACHE.clear()
+        F._SPEED_SHIFT_CACHE.clear()
+        F._SPEED_FAST_ACCEPT = 0.0
+        area = F.read_speed(roi, fake_layout(roi.shape[1], roi.shape[0]), tpls)
         F._resize_area = F._resize_nearest
         F._TPL_SHAPE_CACHE.clear()
+        F._SPEED_SHIFT_CACHE.clear()
         near = F.read_speed(roi, fake_layout(roi.shape[1], roi.shape[0]), tpls)
     finally:
         F._resize_area = real
+        F._SPEED_FAST_ACCEPT = real_accept
         F._TPL_SHAPE_CACHE.clear()
+        F._SPEED_SHIFT_CACHE.clear()
     return area, near
 
 

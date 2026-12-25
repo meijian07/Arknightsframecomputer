@@ -25,6 +25,10 @@ PAUSE_RUN_LO = 0.11
 BATTLE_HOLD_FRAMES = 120
 BAR_MOVE_HOLD = 60
 BAR_PRESENT_STATES = ('TRACK', 'MAX', 'MAX_FADE', 'MAX_COVER', 'OCCLUDED')
+# 仅用于初次进关确认的可见费用条状态（排除黑屏 EMPTY 与加载页易误判的 OCCLUDED）
+BAR_VISIBLE_STATES = ('TRACK', 'MAX', 'MAX_FADE', 'MAX_COVER')
+# 连续多少拍「无 HUD 且费用条为空」即视作退出战斗/黑屏切换，立刻切回待机态
+BLACK_EXIT_FRAMES = 6
 # 连续多少拍倍速键全空白才视为拖拽子弹时间（防单拍闪烁/遮挡误减速）
 DRAG_BLANK_HOLD = 4
 # 放弃/设置弹窗全条彩色遮挡占比门限（正常鼠标光标仅占局部若干列）
@@ -64,6 +68,11 @@ class BattleGate:
         self._occ_bar_adv: int = 0
         # 边界态（EMPTY / fill < 2 / fill >= visible_w - 2）费用条连续静止秒数
         self._edge_still_s: float = 0.0
+        # 连续「无 HUD 且费用条 EMPTY」拍数（退关进黑屏时快速退出关内态）
+        self._blank_run: int = 0
+        # 待机态是否见过黑屏/加载/暗态进关过场（AFA 式：见过后再见亮白倍速键即可触发开算，
+        # 即使鼠标正好悬停遮挡暂停键）
+        self._saw_prebattle: bool = False
 
     def reset_battle(self) -> None:
         self._run_prev = None
@@ -77,6 +86,8 @@ class BattleGate:
         self._track_still_s = 0.0
         self._occ_bar_adv = 0
         self._edge_still_s = 0.0
+        self._blank_run = 0
+        self._saw_prebattle = False
 
     def update(self, bar: BarReading, pause: PauseReading,
                speed: SpeedReading, dt: float = 0.0,
@@ -136,8 +147,12 @@ class BattleGate:
         self._run_prev = running
         paused = not running
 
-        # 3) 关卡内外判定（进关必见 HUD；关内放宽至 HUD 或费用条在动）
-        hud_present = bool(pause.drawn or speed.drawn or speed.has_digit or speed.bullet)
+        # 3) 关卡内外判定（严格进关确认 + 关内放宽保持 + 黑屏快速退出）
+        speed_confirmed = bool((speed.has_digit and not math.isnan(speed.m)) or speed.bullet)
+        pause_confirmed = bool(pause.drawn and not pause_occluded)
+        speed_hud = bool(speed_confirmed or (speed.drawn and not (speed.has_digit and math.isnan(speed.m))))
+        hud_present = bool(pause.drawn or speed_hud)
+        bar_visible = bar.state in BAR_VISIBLE_STATES
         bar_present = bar.state in BAR_PRESENT_STATES
         bar_moved = (
             bar.state == 'TRACK'
@@ -153,27 +168,65 @@ class BattleGate:
         elif self._move_hold > 0:
             self._move_hold -= 1
 
-        if self._battle_hold > 0:
-            if hud_present or (bar_present and self._move_hold > 0):
-                self._battle_hold = BATTLE_HOLD_FRAMES
-            else:
-                self._battle_hold -= 1
-            in_battle = self._battle_hold > 0
+        if not hud_present and bar.state == 'EMPTY':
+            self._blank_run += 1
         else:
-            if hud_present and (bar_present or bar.state == 'EMPTY'):
-                self._battle_hold = BATTLE_HOLD_FRAMES
-                in_battle = True
+            self._blank_run = 0
+
+        if self._battle_hold > 0:
+            if self._blank_run >= BLACK_EXIT_FRAMES:
+                self._battle_hold = 0
+                self._run_prev = None
+                in_battle = False
             else:
+                if hud_present or (bar_present and self._move_hold > 0):
+                    self._battle_hold = BATTLE_HOLD_FRAMES
+                else:
+                    self._battle_hold -= 1
+                in_battle = self._battle_hold > 0
+        else:
+            pause_bright = bool(getattr(pause, 'bright', True))
+            speed_bright = bool(getattr(speed, 'bright', True))
+            pause_explicit_stop = bool(pause.drawn and not pause_occluded and not pause.running)
+            speed_bright_entry = bool(speed_confirmed and speed_bright and not pause_explicit_stop)
+            hud_bright = bool((pause_confirmed and pause_bright) or (speed_confirmed and speed_bright))
+            can_enter = (
+                (pause_confirmed and speed_confirmed and hud_bright)
+                or (pause.running and pause_confirmed and pause_bright)
+                or (speed_bright_entry and self._saw_prebattle)
+                or (bar_visible and (bar.dim or not self._saw_prebattle)
+                    and (pause_confirmed or speed_confirmed))
+            )
+            if can_enter:
+                entered_from_prebattle = self._saw_prebattle
+                self._battle_hold = BATTLE_HOLD_FRAMES
+                self._saw_prebattle = False
+                in_battle = True
+                # 刚从黑屏/暗态过场进入且倍速键跳亮白时，即使光标正好悬停遮挡暂停键也直接起算
+                if entered_from_prebattle and pause_occluded and speed_bright_entry:
+                    running = True
+                    paused = False
+                    self._run_prev = True
+            else:
+                if not pause_bright and not speed_bright and bar.state == 'EMPTY':
+                    self._saw_prebattle = True
                 in_battle = False
 
         if not in_battle:
+            self._run_prev = None
             self._digit_seen = False
             self._bullet = False
             self._drag_blank_run = 0
             self._track_still_s = 0.0
             self._occ_bar_adv = 0
             self._edge_still_s = 0.0
-            return GateState(False, running, paused, 0.0, self.last_m, False)
+            return GateState(False, False, True, 0.0, self.last_m, False)
+
+        # 关内黑屏过渡第 3~5 拍立即冻结，避免退出战斗瞬间多记帧
+        if self._blank_run >= 3:
+            self._track_still_s = 0.0
+            self._edge_still_s = 0.0
+            return GateState(True, False, True, 0.0, self.last_m, self._bullet)
 
         if paused:
             # 真正暂停态（暂停键显示 ▶）必须清零静止计时，并已同步 _last_fill，

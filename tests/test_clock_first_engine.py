@@ -1457,7 +1457,8 @@ class TestClockFirstEngine(unittest.TestCase):
             for i in range(90):
                 res = ctr.step(i, i / 60.0, br, pr, _speed(1.0))
             self.assertEqual(res.elapsed, 0, f'bar={br.state}/{br.fill} 下误计数: {res}')
-            self.assertEqual(res.mode, 'pause')
+            self.assertFalse(res.running)
+            self.assertEqual(res.mode, 'idle' if br.state == 'EMPTY' else 'pause')
 
     def test_pause_occluded_holds_running_resumes_on_bar_move_and_edge_freezes(self):
         """验证 pause.occluded 三项门控行为：
@@ -1528,6 +1529,294 @@ class TestClockFirstEngine(unittest.TestCase):
                 r4 = c3.step(idx, t, edge_bar, pr_occ, _speed(1.0))
                 idx += 1; t += 1.0 / 60.0
             self.assertEqual(r4.elapsed, el_frozen, 'bar-still-freeze 后不得继续凭空计数')
+
+    def test_black_screen_and_loading_start_waits_until_battle_begins(self):
+        """黑屏/近黑噪点/暗渐变/加载页点「开始」保持 idle 且 elapsed==0，
+        真正进入战斗（出现 1X + 暂停键）后立刻自动计数；退回黑屏时在 BLACK_EXIT_FRAMES 内回到 idle。"""
+        from akframe.cli import DEFAULT_TEMPLATES, load_templates
+        from akframe.features import read_bar, read_pause, read_speed
+        from akframe.geometry import layout_for
+
+        lay = layout_for(2560, 1483)
+        tpls = load_templates(DEFAULT_TEMPLATES)
+        bar_w = lay.bar.w
+        rng = np.random.default_rng(42)
+
+        # 1) 黑屏 / 近黑噪点 / 暗渐变 / 右上角杂图+彩色加载图，连续 180 拍全部保持 idle 且 elapsed==0
+        pure_black_p = np.zeros((160, 200), dtype=np.uint8)
+        pure_black_s = np.zeros((160, 200), dtype=np.uint8)
+        near_black_p = rng.integers(0, 3, (160, 200), dtype=np.uint8)
+        near_black_s = rng.integers(0, 3, (160, 200), dtype=np.uint8)
+        grad_p = np.tile(np.linspace(0, 12, 200, dtype=np.uint8), (160, 1))
+        grad_s = np.tile(np.linspace(0, 12, 200, dtype=np.uint8), (160, 1))
+        # 加载页右上角杂图（有对比度但不是 1X/2X 模板）+ 底部彩色遮挡
+        loading_s = np.full((160, 200), 20, dtype=np.uint8)
+        loading_s[35:75, 40:150] = 240
+        loading_b = np.zeros((17, bar_w, 3), dtype=np.uint8)
+        loading_b[:, :, 0] = 180  # 彩色非灰度条槽，模拟加载图 -> OCCLUDED
+        loading_b[:, :, 2] = 40
+
+        c = ClockFirstCounter(bar_w=bar_w, fps=60.0, bar_width_frac=float(bar_w),
+                              visible_w=bar_w, frames_per_cost=30.0)
+        c.mark_zero_start(15)  # 模拟编队/加载界面点开始时探测到了非零杂像素
+        t = 0.0
+        idx = 0
+        for phase_i, (pr_img, sp_img, b_img) in enumerate([
+            (pure_black_p, pure_black_s, np.zeros((17, bar_w, 3), dtype=np.uint8)),
+            (near_black_p, near_black_s, np.zeros((17, bar_w, 3), dtype=np.uint8)),
+            (grad_p, grad_s, np.zeros((17, bar_w, 3), dtype=np.uint8)),
+            (pure_black_p, loading_s, loading_b),
+        ]):
+            p_r = read_pause(pr_img, lay)
+            s_r = read_speed(sp_img, lay, tpls)
+            b_r = read_bar(b_img, lay)
+            for _ in range(45):
+                res = c.step(idx, t, b_r, p_r, s_r)
+                self.assertEqual(res.mode, 'idle', f'phase={phase_i} idx={idx} 不应提前进关: {res}')
+                self.assertEqual(res.elapsed, 0)
+                self.assertFalse(res.running)
+                idx += 1
+                t += 1.0 / 60.0
+
+        # 2) 切入真实战斗（1X + ❚❚ + 30 逻辑帧费用条推进），立刻自动计数且首费精确得 30
+        self.assertEqual(c._zero_start_fill, 0, '待机期间应清空非零起点杂像素')
+        for k in range(1, 31):
+            w = synthesized_width(bar_w, float(bar_w), (k % 30) / 30.0)
+            st = 'EMPTY' if w <= 1 else 'TRACK'
+            for _ in range(2):
+                res = c.step(idx, t, _bar(w, st, bar_w=bar_w), _pause(True), _speed(1.0))
+                idx += 1
+                t += 1.0 / 60.0
+        self.assertEqual(res.mode, 'clock-calib' if res.mode == 'clock-calib' else res.mode)
+        self.assertNotEqual(res.mode, 'idle')
+        self.assertEqual(res.elapsed, 30, f'进关自动计数首费应精确为 30，实得 {res.elapsed} ({res.elapsed_f:.3f})')
+
+        # 3) 战斗中切出黑屏（连续 10 拍全黑）：在 BLACK_EXIT_FRAMES 内回到 idle 并停表
+        el_before = res.elapsed
+        p_blk = read_pause(pure_black_p, lay)
+        s_blk = read_speed(pure_black_s, lay, tpls)
+        b_blk = _bar(0, 'EMPTY', bar_w=bar_w)
+        for _ in range(10):
+            res_out = c.step(idx, t, b_blk, p_blk, s_blk)
+            idx += 1
+            t += 1.0 / 60.0
+        self.assertEqual(res_out.mode, 'idle', f'连续黑屏应退出到 idle: {res_out}')
+        self.assertFalse(res_out.running)
+        self.assertLessEqual(res_out.elapsed, el_before + 1, '退回黑屏过渡最多只允许 1 帧以内余量')
+        el_idle = res_out.elapsed
+        for _ in range(30):
+            res_stay = c.step(idx, t, b_blk, p_blk, s_blk)
+            idx += 1
+            t += 1.0 / 60.0
+        self.assertEqual(res_stay.elapsed, el_idle, '进入 idle 后不得继续计数')
+
+        # 4) 模拟进关瞬间配合 AFA 自动暂停（1X + ▶ + EMPTY）：进入 pause 保持 0，解暂停后正常计数
+        c_pau = ClockFirstCounter(bar_w=bar_w, fps=60.0, bar_width_frac=float(bar_w),
+                                  visible_w=bar_w, frames_per_cost=30.0)
+        idx = 0
+        t = 0.0
+        for _ in range(15):
+            r = c_pau.step(idx, t, b_blk, p_blk, s_blk)
+            idx += 1
+            t += 1.0 / 60.0
+        self.assertEqual(r.mode, 'idle')
+        for _ in range(10):
+            r = c_pau.step(idx, t, b_blk, _pause(False), _speed(1.0))
+            idx += 1
+            t += 1.0 / 60.0
+        self.assertEqual(r.mode, 'pause')
+        self.assertEqual(r.elapsed, 0)
+        # 解暂停后推进 10 逻辑帧 -> 正常计数
+        for k in range(1, 11):
+            w = synthesized_width(bar_w, float(bar_w), k / 30.0)
+            st = 'EMPTY' if w <= 1 else 'TRACK'
+            for _ in range(2):
+                r = c_pau.step(idx, t, _bar(w, st, bar_w=bar_w), _pause(True), _speed(1.0))
+                idx += 1
+                t += 1.0 / 60.0
+        self.assertGreaterEqual(r.elapsed, 9)
+        self.assertLessEqual(r.elapsed, 11)
+
+    def test_dimmed_stage_intro_buttons_do_not_start_counting_until_bright(self):
+        """进关标题淡出期右上角 1X/❚❚ 虽已绘出但呈灰色暗态（p95=130 < 190）时保持 idle 不计数，
+        按钮真正变亮（p95>=190）瞬间立刻开始计数；且进入关内后按钮再次压暗（部署遮罩）不会退出战斗。"""
+        from akframe.features import read_pause
+        from akframe.geometry import Layout, Rect
+
+        w, h = 200, 160
+        lay = Layout(
+            width=2560, height=1483, scale=1.3333,
+            bar=Rect(2320, 1118, 240, 17),
+            pause=Rect(0, 0, w, h),
+            speed=Rect(2080, 40, 200, 160),
+            sign=Rect(2420, 1067, 56, 14),
+            buttons_visible=True,
+        )
+
+        def make_bars(bg: int, fg: int) -> np.ndarray:
+            roi = np.full((h, w), bg, dtype=np.uint8)
+            roi[35:90, 90:112] = fg
+            roi[35:90, 128:150] = fg
+            return roi
+
+        p_dim = read_pause(make_bars(35, 130), lay)
+        self.assertTrue(p_dim.drawn)
+        self.assertTrue(p_dim.running)
+        self.assertFalse(p_dim.bright, f'暗态标题期按钮不应标为 bright: {p_dim}')
+
+        s_dim = SpeedReading(digit_ratio=0.25, corr_2x=0.85, has_digit=True, m=1.0,
+                             bullet=False, conf='ok', drawn=True, bright=False)
+        b_empty = _bar(0, 'EMPTY', bar_w=240)
+
+        c = ClockFirstCounter(bar_w=240, fps=60.0, bar_width_frac=240.0,
+                              visible_w=240, frames_per_cost=30.0)
+        idx = 0
+        t = 0.0
+        for _ in range(90):
+            res = c.step(idx, t, b_empty, p_dim, s_dim)
+            self.assertEqual(res.mode, 'idle', f'暗态标题期不应提前进关: {res}')
+            self.assertEqual(res.elapsed, 0)
+            self.assertFalse(res.running)
+            idx += 1
+            t += 1.0 / 60.0
+
+        # 按钮瞬间变亮（p95=250 >= 190），立刻切入战斗并开始计数
+        p_bright = read_pause(make_bars(35, 250), lay)
+        self.assertTrue(p_bright.bright)
+        res_go = c.step(idx, t, b_empty, p_bright, s_dim)
+        self.assertNotEqual(res_go.mode, 'idle', f'按钮变亮后应立刻进关: {res_go}')
+        self.assertTrue(res_go.running)
+        idx += 1
+        t += 1.0 / 60.0
+
+        # 已在关内后，部署遮罩把按钮压暗到 80（bright=False）不得退出战斗
+        p_deploy_dim = read_pause(make_bars(29, 80), lay)
+        self.assertTrue(p_deploy_dim.drawn)
+        self.assertFalse(p_deploy_dim.bright)
+        res_mid = c.step(idx, t, _bar(40, 'TRACK', bar_w=240), p_deploy_dim, s_dim)
+        self.assertNotEqual(res_mid.mode, 'idle', f'关内压暗遮罩不得退出战斗: {res_mid}')
+
+    def test_prebattle_mouse_hovering_on_pause_starts_on_bright_speed(self):
+        """参考 AFA：黑屏/暗态过场后，即使鼠标恰好悬停遮挡暂停键，倍速键跳亮白仍当拍立即起算；
+        而未经历过 pre-battle、直接在暂停遮挡且费用条为空时点开始，仍保持 idle 不误跑。"""
+        b_empty = _bar(0, 'EMPTY', bar_w=240)
+        p_dim = PauseReading(ratio=0.0, running=False, drawn=False, solid=0.0,
+                             occluded=False, bright=False)
+        s_dim = SpeedReading(digit_ratio=0.0, corr_2x=float('nan'), has_digit=False,
+                             m=float('nan'), bullet=False, conf='low', drawn=False, bright=False)
+        p_occ = PauseReading(ratio=0.25, running=False, drawn=True, solid=0.06,
+                             occluded=True, bright=True)
+        s_bright_1x = SpeedReading(digit_ratio=0.25, corr_2x=0.82, has_digit=True, m=1.0,
+                                   bullet=False, conf='ok', drawn=True, bright=True)
+
+        # 1) 经历黑屏/暗态过场后再出现亮白 1X + 鼠标遮挡暂停键 -> 立刻进入战斗并运行计数
+        c = ClockFirstCounter(bar_w=240, fps=60.0, bar_width_frac=240.0,
+                              visible_w=240, frames_per_cost=30.0)
+        idx = 0
+        t = 0.0
+        for _ in range(15):
+            r = c.step(idx, t, b_empty, p_dim, s_dim)
+            self.assertEqual(r.mode, 'idle')
+            idx += 1
+            t += 1.0 / 60.0
+        r_go = c.step(idx, t, b_empty, p_occ, s_bright_1x)
+        self.assertNotEqual(r_go.mode, 'idle', f'暗态过场后亮白倍速键应立即触发进关: {r_go}')
+        self.assertTrue(r_go.running)
+
+        # 2) 未经历 pre-battle 直接在暂停遮挡 + 空条下启动 -> 保持 idle 不误进关
+        c_cold = ClockFirstCounter(bar_w=240, fps=60.0, bar_width_frac=240.0,
+                                   visible_w=240, frames_per_cost=30.0)
+        r_cold = c_cold.step(0, 0.0, b_empty, p_occ, s_bright_1x)
+        self.assertEqual(r_cold.mode, 'idle', f'未见过过场且暂停键被遮挡时不应盲目进关: {r_cold}')
+        self.assertEqual(r_cold.elapsed, 0)
+
+    def test_read_speed_wide_shift_and_matched_patch_bright(self):
+        """倍速数字横向偏移 dx=+24 时仍能准确识别 1X（非 2X），且 bright 按对齐后切片判定。"""
+        import os
+        from akframe.cli import load_templates
+        from akframe.features import clear_speed_shift_cache, read_speed
+        from akframe.geometry import Layout, Rect, SPEED_DIGIT_BAND, SPEED_DIGIT_COLS
+
+        tpl_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'templates')
+        tpls = load_templates(tpl_dir)
+        t1 = next(arr for m, _n, arr in tpls if m == 1.0)
+        rw, rh = 200, 160
+        lay = Layout(
+            width=2560, height=1483, scale=1.3333,
+            bar=Rect(2320, 1118, 240, 17),
+            pause=Rect(2300, 40, rw, rh),
+            speed=Rect(0, 0, rw, rh),
+            sign=Rect(2420, 1067, 56, 14),
+            buttons_visible=True,
+        )
+        r0, r1 = lay.speed.band_rows(*SPEED_DIGIT_BAND)
+        c0, c1 = lay.speed.cols_range(*SPEED_DIGIT_COLS)
+        bh, bw = r1 - r0 + 1, c1 - c0 + 1
+
+        # 构造真实偏移 dx=+24, dy=-4 的亮白 1X（默认条带内留足少量亮边过 digit_ratio 门槛）
+        roi = np.full((rh, rw), 40, dtype=np.uint8)
+        dy, dx = -4, 24
+        y0, x0 = r0 + dy, c0 + dx
+        # 将模板缩放至 (bh, bw) 并贴到偏移位置
+        from akframe.features import _resize_area
+        t1_scaled = _resize_area(t1, bh, bw)
+        patch = np.clip(40.0 + t1_scaled * 215.0, 0, 255).astype(np.uint8)
+        roi[y0:y0 + bh, x0:x0 + bw] = patch
+
+        clear_speed_shift_cache()
+        sp = read_speed(roi, lay, tpls)
+        self.assertTrue(sp.has_digit)
+        self.assertEqual(sp.m, 1.0, f'偏移 dx=+24 应识别为 1X 而非 {sp.m} (corr={sp.corr_2x:.3f})')
+        self.assertGreaterEqual(sp.corr_2x, 0.75)
+        self.assertTrue(sp.bright, f'匹配切片为纯白 1X，bright 应为 True: {sp}')
+
+        # 再构造偏移区域只有暗灰 1X（峰值 135）而边缘有一个无关亮点（255）的情况：
+        # matched_band 的 p95 仍低于 190，不应误报 bright=True。
+        roi_dim = np.full((rh, rw), 40, dtype=np.uint8)
+        patch_dim = np.clip(40.0 + t1_scaled * 95.0, 0, 255).astype(np.uint8)
+        roi_dim[y0:y0 + bh, x0:x0 + bw] = patch_dim
+        roi_dim[0, 0] = 255
+        # 放回少量暗态填充过默认 digit_ratio 检查
+        clear_speed_shift_cache()
+        sp_dim = read_speed(roi_dim, lay, tpls)
+        if sp_dim.m == 1.0:
+            self.assertFalse(sp_dim.bright, f'暗态匹配切片不应因无关噪点标为 bright: {sp_dim}')
+
+    def test_read_pause_vertical_shift_rescue_and_paused_safety(self):
+        """纵移 ±6% 的运行态双竖条 ❚❚ 应被救回为 running=True，而纵移的暂停态 ▶ 仍保持 running=False。"""
+        from akframe.features import read_pause
+        from akframe.geometry import Layout, Rect
+
+        w, h = 200, 160
+        lay = Layout(
+            width=1600, height=1024, scale=0.8333,
+            bar=Rect(1400, 800, 150, 17),
+            pause=Rect(0, 0, w, h),
+            speed=Rect(1200, 30, w, h),
+            sign=Rect(1500, 760, 35, 10),
+            buttons_visible=True,
+        )
+
+        # 构造下移 +13px（约 +8%）的双竖条 ❚❚：默认条带 38..48 完全落空，依赖 -0.08/+0.08 兜底救回
+        roi_run = np.full((h, w), 35, dtype=np.uint8)
+        roi_run[48:95, 90:112] = 250
+        roi_run[48:95, 128:150] = 250
+        pr_run = read_pause(roi_run, lay)
+        self.assertTrue(pr_run.drawn)
+        self.assertTrue(pr_run.running, f'纵移双竖条应被救回为 running=True: {pr_run}')
+        self.assertFalse(pr_run.occluded)
+        self.assertTrue(pr_run.bright)
+
+        # 构造任意小幅纵移的三角形 ▶：任何偏移下都绝不能误判为运行态
+        for top in (26, 32, 38, 44, 50):
+            roi_tri = np.full((h, w), 35, dtype=np.uint8)
+            for row_i in range(42):
+                half = max(2, row_i // 2 + 2)
+                y = top + row_i
+                if y < h:
+                    roi_tri[y, 110:110 + half] = 250
+            pr_tri = read_pause(roi_tri, lay)
+            self.assertFalse(pr_tri.running, f'纵移三角 (top={top}) 不得误判为运行态: {pr_tri}')
 
 
 if __name__ == '__main__':

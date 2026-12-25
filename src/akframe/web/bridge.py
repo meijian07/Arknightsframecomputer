@@ -73,6 +73,12 @@ _TIME_TOKEN_RE = re.compile(r'(\d{1,3}):(\d{1,2}(?:\.\d+)?)')
 _FRAME_TOKEN_RE = re.compile(r'(\d+)(?!\d|[-－]\d)(\s*(?:帧|[fF])?)')
 
 
+def _monitor_ui_scaler(mon) -> float:
+    """安全读取监控器的 ui_scaler，避免 0.0 被 falsy 逻辑误覆盖成 1.0。"""
+    val = getattr(mon, 'ui_scaler', None)
+    return 1.0 if val is None else float(val)
+
+
 def _finite(val, default=None):
     try:
         f = float(val)
@@ -305,7 +311,7 @@ class StudioBridge:
             'rate': float(getattr(monitor, 'rate', 120.0)),
             'templates': list(getattr(monitor, 'templates', ())),
             'build_layout': getattr(monitor, 'build_layout', None),
-            'ui_scaler': float(getattr(monitor, 'ui_scaler', 1.0)),
+            'ui_scaler': _monitor_ui_scaler(monitor),
             'negative': getattr(monitor, 'negative_mode', 'auto'),
         }
 
@@ -976,7 +982,7 @@ class StudioBridge:
                 max(20, min(int(w), fw - max(0, int(x)))),
                 max(4, min(int(h), fh - max(0, int(y)))),
             )
-            scaler = float(getattr(mon, 'ui_scaler', 1.0) or 1.0)
+            scaler = _monitor_ui_scaler(mon)
             client_sz, offset_pt, new_lay = layout_from_bar_box((fw, fh), box, ui_scaler=scaler)
             mon.set_layout(new_lay, keep_elapsed=True)
             if isinstance(mon, WindowMonitor) and mon.window is not None:
@@ -1022,7 +1028,7 @@ class StudioBridge:
             new_lay = replace(cur, **{clean_target: nr})
             new_lay.validate()
             mon.set_layout(new_lay, keep_elapsed=True)
-            scaler = float(getattr(mon, 'ui_scaler', 1.0) or 1.0)
+            scaler = _monitor_ui_scaler(mon)
             if isinstance(mon, WindowMonitor) and mon.window is not None:
                 key = window_key(mon.exe, (fw, fh))
                 save_window_profile(
@@ -1077,7 +1083,7 @@ class StudioBridge:
                 d[1] += int(dy)
                 d[2] += int(dw)
                 d[3] += int(dh)
-                scaler = float(getattr(mon, 'ui_scaler', 1.0) or 1.0)
+                scaler = _monitor_ui_scaler(mon)
                 base = layout_for(cur.width, cur.height, scaler)
                 self.calib_scale = base.scale
                 new_lay = apply_deltas(base, self.deltas, self.calib_scale)
@@ -1095,12 +1101,12 @@ class StudioBridge:
                 save_window_profile(
                     window_key(mon.exe, (cur.width, cur.height)),
                     (cur.width, cur.height), (0, 0),
-                    float(getattr(mon, 'ui_scaler', 1.0) or 1.0),
+                    _monitor_ui_scaler(mon),
                     source='PRTS Studio 微调', note='Web 校准保存',
                     layout=cur, path=mon.profiles_path,
                 )
                 return {'ok': True, 'message': '窗口校准已保存'}
-            scaler = float(getattr(mon, 'ui_scaler', 1.0) or 1.0)
+            scaler = _monitor_ui_scaler(mon)
             base = layout_for(cur.width, cur.height, scaler)
             self._write_pc_calib(base, cur)
             return {'ok': True, 'message': f'PC 端校准已写入 {os.path.basename(self.calib_path)}'}
@@ -1112,7 +1118,7 @@ class StudioBridge:
             mon = self.monitor
             cur = mon.layout
             if cur is not None:
-                scaler = float(getattr(mon, 'ui_scaler', 1.0) or 1.0)
+                scaler = _monitor_ui_scaler(mon)
                 base = layout_for(cur.width, cur.height, scaler)
                 mon.set_layout(base, keep_elapsed=True)
             return {
